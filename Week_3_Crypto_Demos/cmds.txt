@@ -1,6 +1,0 @@
-openssl genrsa -out private.pem 
-openssl rsa -in private.pem -pubout -out public.pem 
-
-openssl rsautl -encrypt -pubin -inkey public.pem -in plaintext.txt -out ciphertext.txt
-openssl rsautl -decrypt -inkey private.pem -in ciphertext.txt -out decrypted.txt
-
