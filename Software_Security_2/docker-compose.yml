@@ -1,0 +1,15 @@
+version: "3.9"
+
+services:
+  comp3355:
+    build: .
+    image: comp3355-env:latest
+    container_name: comp3355
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+    volumes:
+      # Mount the assignment folder so you can edit on macOS and run on Linux
+      - ./assignment:/workspace/assignment
+    # Keep the container running so you can exec into it
+    command: tail -f /dev/null
