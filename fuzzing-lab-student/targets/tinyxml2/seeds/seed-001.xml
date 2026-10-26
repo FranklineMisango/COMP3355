@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<catalog owner="fuzz-lab">
+  <book id="1"><title>Fuzzing</title><price>1.5</price></book>
+  <book id="2"><title>Coverage</title><price>2.0</price></book>
+</catalog>
