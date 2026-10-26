@@ -1,0 +1,30 @@
+$ bash ../Report/capture_heap_layout.sh    # gdb -batch, break on the 2nd infer()
+
+Breakpoint 1, infer () at mindvault.c:85
+== heap base and the chunks left by the warm-up infer() ==
+0x55a6c8741000: 0x0000000000000000 0x0000000000000291
+   ^ 0x290 tcache_perthread_struct: tcache_init() on an empty heap
+0x55a6c8741290: 0x0000000000000000 0x0000000000000051
+0x55a6c87412a0: 0x5243455320504f54 0x7b554b48203a5445
+   ^ 0x50 secret chunk of the warm-up infer(), orphaned: "TOP SECRET: HKU{"
+0x55a6c87412e0: 0x0000000000000000 0x00000000000001e1
+0x55a6c87412f0: 0x000000055a6c8741 0xa161b47b46102ae3
+   ^ FILE for flag.txt, freed by fclose() (fd | key)
+== 2nd infer(), before malloc(64): both notes are freed ==
+$1 = 0x55a6c87414d0        # mem[0] = note A
+$2 = 0x55a6c8741540        # mem[1] = note B
+$3 = 0x55a6c8741548        # mem[1]->data: start of the 512-byte dump
+0x55a6c87414c0: 0x00007f6c6d979228 0x0000000000000071
+0x55a6c87414d0: 0x000000055a6c8741 0xa161b47b46102ae3
+0x55a6c8741530: 0x0000000000000000 0x0000000000000071
+0x55a6c8741540: 0x000055a392189391 0xa161b47b46102ae3
+   ^ A: fd (safe-linked NULL) | key     B: fd (safe-linked A) | key
+   ^ show() reads B->fd as n->len and clamps it to MAXDUMP = 512
+== after infer() returned: the 0x50 secret chunk C follows B ==
+0x55a6c87415a0: 0x0000000000000000 0x0000000000000051
+0x55a6c87415b0: 0x5243455320504f54 0x7b554b48203a5445
+0x55a6c87415c0: 0x75625f6433337266 0x30665f37306e5f37
+   ^ C: user data at 0x55a6c87415b0 = dump + 0x68 (104)
+0x55a6c87415f0: 0x0000000000000000 0x0000000000020a11
+0x55a6c8741600: 0x333372667b554b48 0x306e5f3775625f64
+   ^ top chunk, then the stale stdio buffer: flag at dump + 0xb8 (184)
