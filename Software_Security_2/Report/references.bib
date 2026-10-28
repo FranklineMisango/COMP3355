@@ -1,0 +1,226 @@
+%========================================================================
+% References for the COMP3355 Software Security report.
+% Numeric IEEE style; numbered in order of first citation (sorting=none).
+% Course slides first (the notes the report follows), then the external
+% sources used where the slides do not cover a mechanism.
+%========================================================================
+
+%----------------------------------------------------------- course slides
+@misc{cqian_basics,
+  author       = {Chenxiong Qian},
+  title        = {Software Security: Basics},
+  howpublished = {Lecture slides, COMP3355 Cyber Security (2026 Fall), The University of Hong Kong},
+  year         = {2026}
+}
+
+@misc{cqian_memsafety1,
+  author       = {Chenxiong Qian},
+  title        = {Software Security: Memory Safety ({I})},
+  howpublished = {Lecture slides, COMP3355 Cyber Security (2026 Fall), The University of Hong Kong},
+  year         = {2026}
+}
+
+@misc{cqian_memsafety2,
+  author       = {Chenxiong Qian},
+  title        = {Software Security: Memory Safety ({II})},
+  howpublished = {Lecture slides, COMP3355 Cyber Security (2026 Fall), The University of Hong Kong},
+  year         = {2026}
+}
+
+@misc{cqian_bomitig,
+  author       = {Chenxiong Qian},
+  title        = {Software Security: Buffer-Overflow Mitigation},
+  howpublished = {Lecture slides, COMP3355 Cyber Security (2026 Fall), The University of Hong Kong},
+  year         = {2026}
+}
+
+@misc{cqian_uaffmt,
+  author       = {Chenxiong Qian},
+  title        = {Software Security: {UAF} and Format-String Mitigation},
+  howpublished = {Lecture slides, COMP3355 Cyber Security (2026 Fall), The University of Hong Kong},
+  year         = {2026}
+}
+
+@misc{cqian_iof_tocttou,
+  author       = {Chenxiong Qian},
+  title        = {Software Security: Integer Overflow and {TOCTTOU}},
+  howpublished = {Lecture slides, COMP3355 Cyber Security (2026 Fall), The University of Hong Kong},
+  year         = {2026}
+}
+
+@misc{cqian_heapworkflow,
+  author       = {Chenxiong Qian},
+  title        = {Heap Allocator Workflow},
+  howpublished = {Lecture slides, COMP3355 Cyber Security (2026 Fall), The University of Hong Kong},
+  year         = {2026}
+}
+
+%-------------------------------------------------------- external sources
+@misc{glibc_malloc_internals,
+  author       = {{Free Software Foundation}},
+  title        = {Malloc Internals},
+  howpublished = {glibc wiki},
+  year         = {2022},
+  url          = {https://sourceware.org/glibc/wiki/MallocInternals},
+  urldate      = {2026-10-28}
+}
+
+@misc{glibc_source,
+  author       = {{Free Software Foundation}},
+  title        = {{GNU C Library} source: \texttt{malloc/malloc.c} (safe-linking,
+                  \texttt{tcache\_entry}, \texttt{tcache\_get}/\texttt{tcache\_put})},
+  howpublished = {sourceware.org Git repository},
+  year         = {2026},
+  url          = {https://sourceware.org/git/?p=glibc.git;a=blob_plain;f=malloc/malloc.c;hb=HEAD},
+  urldate      = {2026-10-28}
+}
+
+@misc{how2heap,
+  author       = {{Shellphish CTF Team}},
+  title        = {{how2heap}: A repository for learning various heap exploitation techniques},
+  howpublished = {GitHub},
+  year         = {2026},
+  url          = {https://github.com/shellphish/how2heap},
+  urldate      = {2026-10-28}
+}
+
+@misc{gcc_pie,
+  author       = {{Free Software Foundation}},
+  title        = {{GCC} Manual: Options for Linking (\texttt{-pie}, \texttt{-no-pie})},
+  howpublished = {GNU Compiler Collection documentation},
+  year         = {2026},
+  url          = {https://gcc.gnu.org/onlinedocs/gcc/Link-Options.html},
+  urldate      = {2026-10-28}
+}
+
+@misc{gcc_stack_protector,
+  author       = {{Free Software Foundation}},
+  title        = {{GCC} Manual: Program Instrumentation Options (\texttt{-fstack-protector})},
+  howpublished = {GNU Compiler Collection documentation},
+  year         = {2026},
+  url          = {https://gcc.gnu.org/onlinedocs/gcc/Instrumentation-Options.html},
+  urldate      = {2026-10-28}
+}
+
+@inproceedings{cowan_stackguard,
+  author    = {Crispan Cowan and Calton Pu and Dave Maier and Jonathan Walpole and
+               Peat Bakke and Steve Beattie and Aaron Grier and Perry Wagle and
+               Qian Zhang and Mike Hinton},
+  title     = {{StackGuard}: Automatic Adaptive Detection and Prevention of
+               Buffer-Overflow Attacks},
+  booktitle = {Proceedings of the 7th USENIX Security Symposium},
+  address   = {San Antonio, TX, USA},
+  year      = {1998},
+  pages     = {63--78}
+}
+
+@techreport{newsham_fmt,
+  author      = {Tim Newsham},
+  title       = {Format String Attacks},
+  institution = {Guardent},
+  year        = {2000},
+  month       = sep
+}
+
+@misc{printf3,
+  author       = {Michael Kerrisk},
+  title        = {\texttt{printf(3)} --- {Linux} manual page},
+  howpublished = {Linux man-pages project},
+  year         = {2026},
+  url          = {https://man7.org/linux/man-pages/man3/printf.3.html},
+  urldate      = {2026-10-28}
+}
+
+@misc{sysv_abi,
+  author       = {Michael Matz and Jan Hubi{\v{c}}ka and Andreas Jaeger and Mark Mitchell},
+  title        = {{System V} Application Binary Interface: {AMD64} Architecture
+                  Processor Supplement},
+  howpublished = {x86-64 psABI project},
+  year         = {2026},
+  url          = {https://gitlab.com/x86-psABIs/x86-64-ABI},
+  urldate      = {2026-10-28}
+}
+
+@misc{gdb,
+  author       = {{Free Software Foundation}},
+  title        = {{GDB}: The {GNU} Project Debugger --- Documentation},
+  howpublished = {sourceware.org},
+  year         = {2026},
+  url          = {https://sourceware.org/gdb/documentation/},
+  urldate      = {2026-10-28}
+}
+
+@misc{pwndbg,
+  author       = {{pwndbg contributors}},
+  title        = {{pwndbg}: Exploit Development and Reverse Engineering with {GDB}},
+  howpublished = {GitHub},
+  year         = {2026},
+  url          = {https://github.com/pwndbg/pwndbg},
+  urldate      = {2026-10-28}
+}
+
+@misc{objdump,
+  author       = {{Free Software Foundation}},
+  title        = {{GNU} Binary Utilities: \texttt{objdump}},
+  howpublished = {GNU Binutils documentation},
+  year         = {2026},
+  url          = {https://sourceware.org/binutils/docs/binutils/objdump.html},
+  urldate      = {2026-10-28}
+}
+
+@misc{cert_int32,
+  author       = {{SEI CERT}},
+  title        = {{INT32-C}. {E}nsure that operations on signed integers do not
+                  result in overflow},
+  howpublished = {SEI CERT C Coding Standard, Carnegie Mellon University},
+  year         = {2026},
+  url          = {https://wiki.sei.cmu.edu/confluence/display/c/INT32-C.+Ensure+that+operations+on+signed+integers+do+not+result+in+overflow},
+  urldate      = {2026-10-28}
+}
+
+@misc{cwe190,
+  author       = {{MITRE}},
+  title        = {{CWE-190}: Integer Overflow or Wraparound},
+  howpublished = {Common Weakness Enumeration},
+  year         = {2026},
+  url          = {https://cwe.mitre.org/data/definitions/190.html},
+  urldate      = {2026-10-28}
+}
+
+@misc{cwe367,
+  author       = {{MITRE}},
+  title        = {{CWE-367}: Time-of-check Time-of-use ({TOCTOU}) Race Condition},
+  howpublished = {Common Weakness Enumeration},
+  year         = {2026},
+  url          = {https://cwe.mitre.org/data/definitions/367.html},
+  urldate      = {2026-10-28}
+}
+
+@misc{fopen3,
+  author       = {Michael Kerrisk},
+  title        = {\texttt{fopen(3)} --- {Linux} manual page},
+  howpublished = {Linux man-pages project},
+  year         = {2026},
+  url          = {https://man7.org/linux/man-pages/man3/fopen.3.html},
+  urldate      = {2026-10-28}
+}
+
+@misc{fclose3,
+  author       = {Michael Kerrisk},
+  title        = {\texttt{fclose(3)} --- {Linux} manual page},
+  howpublished = {Linux man-pages project},
+  year         = {2026},
+  url          = {https://man7.org/linux/man-pages/man3/fclose.3.html},
+  urldate      = {2026-10-28}
+}
+
+@misc{glibc_stream_buffering,
+  author       = {{Free Software Foundation}},
+  title        = {The {GNU C Library} Reference Manual: Stream Buffering},
+  howpublished = {GNU C Library documentation},
+  year         = {2026},
+  url          = {https://www.gnu.org/software/libc/manual/html_node/Stream-Buffering.html},
+  urldate      = {2026-10-28}
+}
+
+
