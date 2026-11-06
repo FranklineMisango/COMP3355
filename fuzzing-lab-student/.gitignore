@@ -1,0 +1,14 @@
+# Local secrets and build artefacts for the fuzzing lab (never commit these).
+.flab-creds
+pem_folder/
+passwords.csv
+build/
+source-repos/
+oss-fuzz/
+work/
+.cache/
+*.gcov
+*.gcda
+*.gcno
+*.profraw
+*.profdata
