@@ -92,7 +92,69 @@ def images() -> dict[str, bytes]:
 
 
 # ---------------------------------------------------------------------------
-# Encoder matrix
+def pam(width: int, height: int, pixel) -> bytes:
+    """PAM (P7) container with an alpha channel; cwebp reads it."""
+    header = (f"P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\n"
+              f"MAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n").encode()
+    body = bytearray()
+    for y in range(height):
+        for x in range(width):
+            body += bytes(pixel(x, y, width, height))
+    return header + bytes(body)
+
+
+def alpha_images() -> dict[str, bytes]:
+    """Pictures with an alpha channel: alpha is its own decode path in libwebp."""
+
+    def opaque(x, y, w, h):
+        return (10 + x % 200, 20, 30, 255)
+
+    def gradient_alpha(x, y, w, h):
+        return (x % 256, y % 256, 128, (x * 255) // max(w - 1, 1))
+
+    def binary_alpha(x, y, w, h):
+        return (255, 255, 255, 255 if (x + y) % 2 == 0 else 0)
+
+    def zero_alpha(x, y, w, h):
+        return (100, 150, 200, 0)
+
+    def noise_alpha(x, y, w, h):
+        n = (x * 2654435761 + y * 40503) & 0xFFFFFFFF
+        return ((n >> 8) & 0xFF, (n >> 16) & 0xFF, (n >> 24) & 0xFF, n & 0xFF)
+
+    return {
+        "8x8-opaque-pam": pam(8, 8, opaque),
+        "8x8-alpha-gradient": pam(8, 8, gradient_alpha),
+        "16x16-alpha-binary": pam(16, 16, binary_alpha),
+        "16x16-alpha-zero": pam(16, 16, zero_alpha),
+        "32x32-alpha-noise": pam(32, 32, noise_alpha),
+        "64x48-alpha-gradient": pam(64, 48, gradient_alpha),
+    }
+
+
+# Encoder settings that only make sense with an alpha channel.
+ALPHA_FLAGS = [
+    "-lossless -q 100 -m 6 -exact",
+    "-lossless -q 100 -m 6 -alpha_q 0",
+    "-lossless -q 100 -m 6 -alpha_q 100 -alpha_filter none",
+    "-lossless -q 100 -m 6 -alpha_filter fast -exact",
+    "-lossless -q 100 -m 6 -alpha_filter best",
+    "-q 75 -m 6 -alpha_q 50 -alpha_method 1",
+    "-q 100 -m 0 -alpha_q 100 -exact",
+]
+
+# Settings that change the picture before encoding (hints, resizing, cropping).
+EXTRA_FLAGS = [
+    "-q 75 -m 6 -hint photo",
+    "-q 75 -m 6 -hint graph -sharp_yuv",
+    "-q 75 -m 6 -hint picture",
+    "-q 75 -m 6 -preset photo",
+    "-q 50 -m 6 -resize 32 32",
+    "-q 50 -m 6 -crop 3 3 8 8",
+    "-lossless -q 100 -m 6 -f 50",
+    "-q 25 -m 6 -pass 10 -af",
+]
+
 # ---------------------------------------------------------------------------
 LOSSY = [
     "-q 0 -m 0", "-q 10 -m 4", "-q 50 -m 4 -segments 1", "-q 75 -m 6",
@@ -110,22 +172,29 @@ LOSSLESS = [
 
 
 
-def build_script(out_dir: Path, ppm_dir: Path, fast: bool) -> str:
+def build_script(out_dir: str, ppm_dir: str, fast: bool) -> str:
     """Bash for inside the container: run cwebp over images x parameters."""
-    lines = ["set -eu", f"mkdir -p {out_dir}", "n=0"]
-    for name in images():
-        ppm_path = f"{ppm_dir}/{name}.ppm"
-        for kind, flags in (("lossy", LOSSY), ("ll", LOSSLESS)):
-            for i, flag in enumerate(flags):
-                if fast and i % 2 == 1:
-                    continue
-                tag = "".join(c for c in flag.replace("-", "") if c.isalnum())[:24]
-                dst = f"{out_dir}/{name}--{kind}-{i:02d}-{tag}.webp"
-                lines.append(
-                    f'{CWEBP} -quiet {flag} {ppm_path} -o {dst} 2>/dev/null '
-                    f'&& n=$((n+1)) || rm -f {dst}'
-                )
-    lines.append('echo "encoded $n webp file(s) into ' + str(out_dir) + '"')
+    lines = ["set -u", f"mkdir -p {out_dir}", "n=0"]
+
+    def emit(images: dict[str, bytes], ext: str,
+             groups: list[tuple[str, list[str]]]) -> None:
+        for name in images:
+            for kind, flags in groups:
+                for i, flag in enumerate(flags):
+                    if fast and i % 2 == 1:
+                        continue
+                    tag = "".join(c for c in flag.replace("-", "")
+                                  if c.isalnum())[:24]
+                    dst = f"{out_dir}/{name}--{kind}-{i:02d}-{tag}.webp"
+                    lines.append(
+                        f'{CWEBP} -quiet {flag} {ppm_dir}/{name}{ext} -o "{dst}" '
+                        f'2>/dev/null && n=$((n+1)) || rm -f "{dst}"'
+                    )
+
+    emit(images(), ".ppm", [("lossy", LOSSY), ("ll", LOSSLESS),
+                            ("x", EXTRA_FLAGS)])
+    emit(alpha_images(), ".pam", [("a", ALPHA_FLAGS), ("x", EXTRA_FLAGS)])
+    lines.append(f'echo "encoded $n webp file(s) into {out_dir}"')
     return "\n".join(lines) + "\n"
 
 
@@ -146,6 +215,8 @@ def main() -> int:
 
     for name, data in images().items():
         (ppm_dir / f"{name}.ppm").write_bytes(data)
+    for name, data in alpha_images().items():
+        (ppm_dir / f"{name}.pam").write_bytes(data)
 
     script = HERE / "work" / "libwebp" / "run-cwebp.sh"
     rel_out = "/work/" + str(out_dir.relative_to(HERE))

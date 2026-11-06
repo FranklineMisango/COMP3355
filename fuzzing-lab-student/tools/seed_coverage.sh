@@ -92,6 +92,24 @@ build_oneshot() {
         "source-repos/$slug/tinyxml2.cpp" \
         -o "$target"
       ;;
+    muparser)
+      # C++ parser plus the C API shim the harness drives. muParserTest.cpp is
+      # the library's own gtest suite and is never linked, so skip it.
+      # -DMUPARSER_DLL is what CMakeLists.txt sets for the muparser target; it is
+      # the guard around muParserDLL.cpp, i.e. the whole C API the harness uses.
+      local mu_objs=()
+      local f
+      for f in "source-repos/$slug"/src/*.cpp; do
+        case "$f" in *muParserTest.cpp) continue ;; esac
+        g++ -O0 --coverage -std=c++11 -DMUPARSER_DLL -I "source-repos/$slug/include" \
+          -c "$f" -o "$bin_dir/$(basename "${f%.cpp}").o"
+        mu_objs+=("$bin_dir/$(basename "${f%.cpp}").o")
+      done
+      g++ -O0 --coverage -std=c++11 -I "source-repos/$slug/include" \
+        "$bin_dir/driver.o" \
+        "targets/$slug/oss-fuzz/c_api_fuzzer.cc" \
+        "${mu_objs[@]}" -o "$target"
+      ;;
     giflib)
       # giflib has no configure step, so instrument the sources directly rather
       # than reusing build-target.sh's sanitiser objects: a gcov build must not
