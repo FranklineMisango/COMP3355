@@ -12,3 +12,5 @@ work/
 *.gcno
 *.profraw
 *.profdata
+.env
+
