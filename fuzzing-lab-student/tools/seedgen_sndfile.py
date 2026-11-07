@@ -88,18 +88,90 @@ CONVERSIONS: list[tuple[str, str, str]] = [
     ("mp3", "mp3", "sox -q {src} {dst}"),
 ]
 
+# sox also writes most of libsndfile's *legacy* containers directly, and the
+# container has to be named with -t because the extension is not enough. Each of
+# these is a reader that a PCM corpus can never reach, so they are worth their
+# few kilobytes even though the settings are unremarkable.
+SOX_FORMATS: list[tuple[str, str, str]] = [
+    # IFF 8SVX / 16SV
+    ("8svx-8", "8svx", "sox -q {src} -t 8svx -b 8 {dst}"),
+    ("8svx-16", "8svx", "sox -q {src} -t 8svx -b 16 {dst}"),
+    # Atari AVR (2BIT)
+    ("avr-8", "avr", "sox -q {src} -t avr -b 8 {dst}"),
+    ("avr-16", "avr", "sox -q {src} -t avr -b 16 {dst}"),
+    # HTK waveform
+    ("htk", "htk", "sox -q {src} -t htk {dst}"),
+    # IRCAM SoundFile
+    ("ircam-16", "ircam", "sox -q {src} -t ircam -b 16 {dst}"),
+    ("ircam-f32", "ircam", "sox -q {src} -t ircam -e float -b 32 {dst}"),
+    # MATLAB 4 and 5
+    ("mat4", "mat4", "sox -q {src} -t mat4 {dst}"),
+    ("mat5", "mat5", "sox -q {src} -t mat5 {dst}"),
+    # NIST SPHERE, all four codings
+    ("sph-16", "sph", "sox -q {src} -t sph -b 16 {dst}"),
+    ("sph-8", "sph", "sox -q {src} -t sph -b 8 {dst}"),
+    ("sph-ulaw", "sph", "sox -q {src} -t sph -e mu-law {dst}"),
+    ("sph-alaw", "sph", "sox -q {src} -t sph -e a-law {dst}"),
+    # Paris Audio File, big and little endian
+    ("paf-be", "paf", "sox -q {src} -t paf -b 16 {dst}"),
+    ("paf-8", "paf", "sox -q {src} -t paf -b 8 {dst}"),
+    ("fap-le", "fap", "sox -q {src} -t fap -b 16 {dst}"),
+    # Portland Voice File
+    ("pvf", "pvf", "sox -q {src} -t pvf -b 16 {dst}"),
+    # MIDI Sample Dump Standard
+    ("sds", "sds", "sox -q {src} -t sds -b 8 {dst}"),
+    # Yamaha TXW
+    ("txw", "txw", "sox -q {src} -t txw {dst}"),
+    # Psion WVE (A-law)
+    ("wve", "wve", "sox -q {src} -t wve {dst}"),
+    # FastTracker XI
+    ("xi", "xi", "sox -q {src} -t xi -b 8 {dst}"),
+    ("xi-16", "xi", "sox -q {src} -t xi -b 16 {dst}"),
+    # raw codecs that the reader still has to be handed
+    ("gsm", "gsm", "sox -q {src} -t gsm {dst}"),
+    ("vox", "vox", "sox -q {src} -t vox {dst}"),
+    ("cvsd", "cvsd", "sox -q {src} -t cvsd {dst}"),
+    ("dvms", "vms", "sox -q {src} -t vms {dst}"),
+    ("prc", "prc", "sox -q {src} -t prc {dst}"),
+    ("maud", "maud", "sox -q {src} -t maud {dst}"),
+    ("hcom", "hcom", "sox -q {src} -t hcom {dst}"),
+    ("sndt", "sndt", "sox -q {src} -t sndt {dst}"),
+    # compressed variants of containers we already ship
+    ("wav-gsm", "wav", "sox -q {src} -e gsm-full-rate {dst}"),
+    ("wav-msadpcm", "wav", "sox -q {src} -e ms-adpcm {dst}"),
+    ("wav-f32", "wav", "sox -q {src} -e float -b 32 {dst}"),
+    ("wav-24", "wav", "sox -q {src} -b 24 {dst}"),
+    ("aiff-ima", "aiff", "sox -q {src} -t aiff -e ima-adpcm {dst}"),
+    ("aiff-ulaw", "aiff", "sox -q {src} -t aiff -e mu-law {dst}"),
+    ("au-f32", "au", "sox -q {src} -t au -e float -b 32 {dst}"),
+    ("au-24", "au", "sox -q {src} -t au -b 24 {dst}"),
+    ("caf-alac", "caf", "sox -q {src} -t caf -e alac {dst}"),
+    # encoder settings: same container, different framing/headers
+    ("flac-c0", "flac", "flac -s -f -0 -o {dst} {src}"),
+    ("flac-c8", "flac", "flac -s -f -8 -o {dst} {src}"),
+    ("flac-24", "flac", "flac -s -f -b 24 -o {dst} {src}"),
+    ("ogg-q0", "ogg", "oggenc -Q -q -1 -o {dst} {src}"),
+    ("ogg-q10", "ogg", "oggenc -Q -q 10 -o {dst} {src}"),
+    ("opus-6k", "opus", "opusenc --quiet --bitrate 6 {src} {dst}"),
+    ("opus-510k", "opus", "opusenc --quiet --bitrate 510 {src} {dst}"),
+    ("opus-48k-mono", "opus", "opusenc --quiet --downmix-mono --bitrate 32 {src} {dst}"),
+]
+
+# Everything the build script runs: the modern conversions plus the legacy ones.
+ALL_CONVERSIONS = CONVERSIONS + SOX_FORMATS
+
 
 def build_script(out_dir: str, src_dir: str) -> str:
-    lines = ["set -u", f"mkdir -p {out_dir}", "n=0"]
+    lines = ["set -u", f"mkdir -p {out_dir}", "n=0", "fail=0"]
     for name in sources():
         src = f"{src_dir}/{name}.wav"
-        for label, ext, tmpl in CONVERSIONS:
+        for label, ext, tmpl in ALL_CONVERSIONS:
             dst = f"{out_dir}/{name}--{label}.{ext}"
             lines.append(
                 f"{tmpl.format(src=src, dst=dst)} >/dev/null 2>&1 "
-                f"&& n=$((n+1)) || rm -f {dst}"
+                f"&& n=$((n+1)) || {{ rm -f {dst}; fail=$((fail+1)); }}"
             )
-    lines.append(f'echo "encoded $n file(s) into {out_dir}"')
+    lines.append(f'echo "encoded $n file(s) into {out_dir} ($fail unsupported)"')
     return "\n".join(lines) + "\n"
 
 
