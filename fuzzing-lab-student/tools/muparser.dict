@@ -1,0 +1,109 @@
+# libFuzzer dictionary for muparser's c_api_fuzzer.
+#
+# The harness splits the input in half: bytes [2, 2+n) are the expression, the
+# rest is a custom name/operator charset. A byte-level mutator has no way to
+# guess muparser's multi-character tokens (<=, ==, &&, atan2, "and"), so the
+# tokenizer's operator/number paths stay dark unless they are handed over here.
+#
+#   ./build/muparser/libfuzzer/c_api_fuzzer -dict=tools/muparser.dict <out> <seeds...>
+
+# binary / comparison / logic operators
+"+"
+"-"
+"*"
+"/"
+"^"
+"%"
+"<"
+">"
+"<="
+">="
+"=="
+"!="
+"&&"
+"||"
+"and"
+"or"
+"xor"
+
+# integer-parser operators (they only exist on muBASETYPE_INT)
+"&"
+"|"
+"<<"
+">>"
+"shl"
+"shr"
+"mod"
+
+# ternary and statement separators
+"?"
+":"
+","
+
+# unary / postfix / grouping
+"!"
+"!!"
+"("
+")"
+"+="
+"()"
+
+# built-in functions (variadic ones take 1..n arguments)
+"abs"
+"acos"
+"acosh"
+"asin"
+"asinh"
+"atan"
+"atan2"
+"atanh"
+"avg"
+"cos"
+"cosh"
+"cot"
+"coth"
+"exp"
+"if"
+"ln"
+"log"
+"log10"
+"log2"
+"max"
+"min"
+"rint"
+"rnd"
+"sign"
+"sin"
+"sinh"
+"sqrt"
+"sum"
+"tan"
+"tanh"
+
+# names the harness itself defines, so a mutation keeps evaluating instead of
+# dying in the tokenizer
+"v1"
+"c1"
+"s1"
+"f1"
+"f2"
+"test"
+
+# literal forms: hex, exponent, separators, the two built-in constants
+"0x"
+"0X"
+"0b"
+"1e"
+"."
+"_pi"
+"_e"
+
+# string tokens (ParserTokenReader::IsString) and the escape inside them
+"\""
+"\"a\""
+"\\\""
+
+# assignment (only reachable through mupEvalMulti's statement list)
+"=1"
+"a=1"
+"1,a=1,a"

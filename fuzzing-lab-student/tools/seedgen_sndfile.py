@@ -23,8 +23,11 @@ The conversions run inside the container, next to the encoders.
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -190,13 +193,25 @@ def main() -> int:
         (src_dir / f"{name}.wav").write_bytes(data)
 
     script = HERE / "work" / "libsndfile" / "run-encoders.sh"
-    rel_out = "/work/" + str(out_dir.relative_to(HERE))
-    rel_src = "/work/" + str(src_dir.relative_to(HERE))
-    script.write_text(build_script(rel_out, rel_src))
 
-    subprocess.run([str(HERE / "scripts" / "in-container.sh"),
-                    "bash", "/work/work/libsndfile/run-encoders.sh"],
-                   check=True)
+    # Two execution modes. Inside the toolchain container the handout is mounted
+    # at /work; on a plain Linux server with sox/flac/oggenc/opusenc installed
+    # there is no docker and the conversions run straight on the host.
+    native = os.environ.get("FLAB_NATIVE") == "1" or shutil.which("docker") is None
+    if native:
+        missing = [t for t in ("sox", "flac", "oggenc", "opusenc") if not shutil.which(t)]
+        if missing:
+            print(f"warning: not on PATH: {' '.join(missing)} "
+                  f"(apt install sox flac vorbis-tools opus-tools)", file=sys.stderr)
+        script.write_text(build_script(str(out_dir), str(src_dir)))
+        subprocess.run(["bash", str(script)], check=True)
+    else:
+        rel_out = "/work/" + str(out_dir.relative_to(HERE))
+        rel_src = "/work/" + str(src_dir.relative_to(HERE))
+        script.write_text(build_script(rel_out, rel_src))
+        subprocess.run([str(HERE / "scripts" / "in-container.sh"),
+                        "bash", "/work/work/libsndfile/run-encoders.sh"],
+                       check=True)
 
     written = [f for f in out_dir.iterdir() if f.is_file()]
     total = sum(f.stat().st_size for f in written)
