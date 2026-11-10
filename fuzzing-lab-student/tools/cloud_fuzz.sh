@@ -113,15 +113,20 @@ run_libfuzzer() {
     -entropic=1
     -reduce_inputs=1
     "-max_len=${FLAB_MAX_LEN:-4096}"
-    "-rss_limit_mb=${FLAB_RSS_MB:-4096}"
-    "-malloc_limit_mb=2048"
+    "-rss_limit_mb=${FLAB_RSS_MB:-2048}"
+    "-malloc_limit_mb=${FLAB_MALLOC_MB:-1024}"
     "-artifact_prefix=work/$slug/cloud/crashes/"
     -print_final_stats=1
   )
 
   echo "== $slug/libfuzzer: ${workers} worker(s), ${secs}s, corpus $corpus ($seeded file(s))"
   # shellcheck disable=SC2086
-  in_env "cd /work && ./$bin $(printf '%q ' "${args[@]}")" || true
+  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+    # Native mode: run from repo root ($here), not /work
+    cd "$here" && ./"$bin" "${args[@]}" || true
+  else
+    in_env "cd /work && ./$bin $(printf '%q ' "${args[@]}")" || true
+  fi
 
   echo
   echo "== corpus now: $(find "$corpus" -maxdepth 1 -type f | wc -l) file(s), \
@@ -147,7 +152,24 @@ build_afl() {
   [[ -d "$src" ]] || die "run ./scripts/fetch-sources.sh $slug first"
 
   echo "== building $slug with afl-clang-fast (PCGUARD instrumentation, jobs=$jobs)"
-  in_env "set -e
+  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+    # Native mode
+    cd "$here/$src" && set -e
+    export CC=afl-clang-fast CXX=afl-clang-fast++
+    export AFL_LLVM_INSTRUMENT=PCGUARD
+    if [ -n "${FLAB_AFL_LAF:-}" ]; then export AFL_LLVM_LAF_ALL=1; fi
+    export AFL_QUIET=1
+    export CFLAGS='-O1 -g -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fno-omit-frame-pointer'
+    [[ -x ./configure ]] || autoreconf -vif >/dev/null 2>&1
+    [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
+    ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
+    make -j$jobs src/libsndfile.la >/dev/null
+    mkdir -p "$here/build/$slug/afl"
+    afl-clang-fast++ -O1 -g -std=c++11 -I include -I src -I ossfuzz \
+      ossfuzz/$entry.cc src/.libs/libsndfile.a \
+      /usr/lib/afl/libAFLDriver.a -lFLAC -lmp3lame -lmpg123 -lvorbisenc -lvorbis -logg -lopus -lm -o "$here/build/$slug/afl/$entry"
+  else
+    in_env "set -e
 cd /work/$src
 export CC=afl-clang-fast CXX=afl-clang-fast++
 export AFL_LLVM_INSTRUMENT=PCGUARD
@@ -155,8 +177,6 @@ if [ -n "\${FLAB_AFL_LAF:-}" ]; then export AFL_LLVM_LAF_ALL=1; fi
 export AFL_QUIET=1
 export CFLAGS='-O1 -g -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fno-omit-frame-pointer'
 [[ -x ./configure ]] || autoreconf -vif >/dev/null 2>&1
-# Objects from an earlier build carry a different sanitiser/instrumentation
-# flavour; reusing them either fails to link or silently skews the feedback.
 [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
 ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
 make -j$jobs src/libsndfile.la >/dev/null
@@ -173,6 +193,7 @@ afl-clang-fast++ -O1 -g -std=c++11 -I include -I src -I ossfuzz \\
     echo "== light AFL build failed; using the OSS-Fuzz builder image instead"
     ./scripts/build-target.sh "$slug" afl --oss-fuzz >/dev/null 2>&1 || true
   }
+  fi
   [[ -x "build/$slug/afl/$entry" ]] || die "no AFL binary at build/$slug/afl/$entry"
   echo "== ready: build/$slug/afl/$entry"
 }
@@ -202,8 +223,14 @@ run_afl() {
   for (( i = 1; i <= workers; i++ )); do
     local role="-S s$i"
     (( i == 1 )) && role="-M main"
-    in_env "cd /work && afl-fuzz $role -i '$indir' -o '$outdir' -m none -t 5000+ \
+    if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+      # Native mode: run from repo root
+      (cd "$here" && afl-fuzz $role -i "$indir" -o "$outdir" -m none -t 5000+ \
+-V $secs -- "./$bin" @@ >/dev/null 2>&1) &
+    else
+      in_env "cd /work && afl-fuzz $role -i '$indir' -o '$outdir' -m none -t 5000+ \
 -V $secs -- './$bin' @@ >/dev/null 2>&1" &
+    fi
     pids+=("$!")
   done
   for i in "${pids[@]}"; do wait "$i" || true; done
@@ -234,13 +261,25 @@ build_ubsan() {
   [[ -d "$src" ]] || die "run ./scripts/fetch-sources.sh $slug first"
 
   echo "== building $slug with address+undefined sanitisers (jobs=$jobs)"
-  in_env "set -e
+  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+    # Native mode
+    cd "$here/$src" && set -e
+    export CC=clang CXX=clang++
+    export CFLAGS='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined'
+    export CXXFLAGS="$CFLAGS"
+    [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
+    ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null 2>&1
+    make -j$jobs src/libsndfile.la >/dev/null
+    mkdir -p "$here/build/$slug/ubsan"
+    clang++ -O1 -g -fsanitize=fuzzer,address,undefined -I include -I src -I ossfuzz \
+      ossfuzz/$entry.cc src/.libs/libsndfile.a -lFLAC -lmp3lame -lmpg123 -lvorbisenc -lvorbis -logg -lopus -lm \
+      -o "$here/build/$slug/ubsan/$entry"
+  else
+    in_env "set -e
 cd /work/$src
 export CC=clang CXX=clang++
 export CFLAGS='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined'
 export CXXFLAGS=\"\$CFLAGS\"
-# Objects from an earlier build carry a different sanitiser/instrumentation
-# flavour; reusing them either fails to link or silently skews the feedback.
 [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
 ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null 2>&1
 make -j$jobs src/libsndfile.la >/dev/null
@@ -249,6 +288,7 @@ clang++ -O1 -g -fsanitize=fuzzer,address,undefined -I include -I src -I ossfuzz 
   ossfuzz/$entry.cc src/.libs/libsndfile.a -lFLAC -lmp3lame -lmpg123 -lvorbisenc -lvorbis -logg -lopus -lm \\
   -o /work/build/$slug/ubsan/$entry
 " || die "sanitizer build failed"
+  fi
 }
 
 run_bugs() {
@@ -270,12 +310,22 @@ run_bugs() {
   done
 
   echo "== $slug/ubsan: ${workers} worker(s), ${secs}s, corpus $corpus"
-  in_env "cd /work && UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
+  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+    # Native mode
+    cd "$here" && UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
+    ASAN_OPTIONS='abort_on_error=1:detect_leaks=0:allocator_may_return_null=1' \
+    ./"$bin" "$corpus" -fork=$workers -max_total_time=$secs -use_value_profile=1 \
+      -rss_limit_mb=${FLAB_RSS_MB:-2048} -malloc_limit_mb=${FLAB_MALLOC_MB:-1024} \
+      -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
+      -artifact_prefix="$arts/" -print_final_stats=1 2>&1 | tail -4 || true
+  else
+    in_env "cd /work && UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
 ASAN_OPTIONS='abort_on_error=1:detect_leaks=0:allocator_may_return_null=1' \
 ./$bin '$corpus' -fork=$workers -max_total_time=$secs -use_value_profile=1 \
   -rss_limit_mb=4096 -malloc_limit_mb=2048 \
   -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
   -artifact_prefix='$arts/' -print_final_stats=1" 2>&1 | tail -4 || true
+  fi
 
   local n; n=$(find "$arts" -type f 2>/dev/null | wc -l)
   echo "== artifacts: $n"
@@ -314,7 +364,12 @@ do_merge() {
 
   rm -rf "$out"; mkdir -p "$out"
   echo "== merging ${#existing[@]} corpus dir(s) into $out"
-  in_env "cd /work && ./$bin -merge=1 '$out' $(printf '%q ' "${existing[@]}")" 2>&1 | tail -3
+  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+    # Native mode
+    cd "$here" && ./"$bin" -merge=1 "$out" "${existing[@]}" 2>&1 | tail -3
+  else
+    in_env "cd /work && ./$bin -merge=1 '$out' $(printf '%q ' "${existing[@]}")" 2>&1 | tail -3
+  fi
   echo "== merged corpus: $(find "$out" -maxdepth 1 -type f | wc -l) file(s), \
 $(du -sb "$out" | cut -f1) bytes"
 }
