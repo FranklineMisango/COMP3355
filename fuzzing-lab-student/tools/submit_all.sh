@@ -42,9 +42,17 @@ for slug in "${targets[@]}"; do
 
   attempt=1
   while true; do
-    if ./scripts/submit-seeds.sh "$slug" "$dir"/* ; then
+    rc=0
+    ./scripts/submit-seeds.sh "$slug" "$dir"/* || rc=$?
+    if (( rc == 0 )); then
       echo "== $slug: queued"
       break
+    fi
+    if (( rc == 3 )); then
+      # Bad credentials or an account that still needs a password change:
+      # retrying only hides the real error behind ten minutes of "still busy".
+      echo "== $slug: login/config rejected (exit 3) — not retrying" >&2
+      exit 3
     fi
     if (( attempt >= retries )); then
       echo "== $slug: giving up after $attempt attempt(s)" >&2

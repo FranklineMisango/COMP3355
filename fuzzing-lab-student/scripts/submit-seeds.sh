@@ -45,8 +45,14 @@ if [[ "$login_status" != "200" ]]; then
   echo "Login failed for $user at $base (HTTP $login_status): $login_data" >&2
   if [[ "$login_status" == "429" ]]; then
     echo "Too many failed attempts: wait, or ask the tutor to unlock the account." >&2
+  elif [[ "$login_status" == "401" ]]; then
+    echo "The password never reaches the server intact: it contains '#' and '\$'." >&2
+    echo "Pass it single-quoted — FLAB_PASSWORD='<your-password>' — and never via a" >&2
+    echo "double-quoted line in .env (\$3 would expand to nothing)." >&2
   fi
-  exit 1
+  # Exit 3 = "credentials/config are wrong, retrying cannot help". Callers use
+  # this to stop a busy-retry loop instead of hammering the login endpoint.
+  exit 3
 fi
 
 # The API is CSRF-protected: every state-changing request has to carry the
@@ -56,12 +62,12 @@ csrf="$(printf '%s' "$login_data" | python3 -c \
   'import json,sys; print(json.load(sys.stdin).get("csrf_token",""))')"
 if [[ -z "$csrf" ]]; then
   echo "The server did not return a CSRF token; is it up to date?" >&2
-  exit 1
+  exit 3
 fi
 if printf '%s' "$login_data" | grep -q '"must_change_password": true'; then
   echo "This account still uses the password from the course roster." >&2
   echo "Sign in at $base and choose a personal password first." >&2
-  exit 1
+  exit 3
 fi
 
 args=(-b "$jar" -H "X-CSRF-Token: $csrf" -F "target=$slug")
