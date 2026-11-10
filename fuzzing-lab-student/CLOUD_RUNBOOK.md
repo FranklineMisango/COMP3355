@@ -1,6 +1,6 @@
 # Cloud Fuzzing Runbook — COMP3355 Fuzzing Lab
 
-## 🎯 Quick Start (Copy-Paste Ready)
+##  Quick Start (Copy-Paste Ready)
 
 ```bash
 # 1. SSH to cloud
@@ -42,7 +42,7 @@ python3 work/flab_status.py target libsndfile
 
 ---
 
-## 📋 Complete Target Reference
+## Complete Target Reference
 
 | Target | Entry Point | Input Format | Build Command | Fuzz Command |
 |--------|-------------|--------------|---------------|--------------|
@@ -72,9 +72,9 @@ export FLAB_DOCKER=0          # 0 = native (your cloud), 1 = Docker (default)
 
 # === RESOURCES (tune these!) ===
 export FLAB_WORKERS=8         # Number of parallel fuzzer processes (fork workers)
-export FLAB_MAX_LEN=4096      # Max input size (bytes)
-export FLAB_RSS_MB=4096       # RSS limit per worker (MB) - REDUCE if OOM killed
-export FLAB_MALLOC_MB=2048    # Malloc limit per worker (MB)
+export FLAB_MAX_LEN=512      # Max input size (bytes)
+export FLAB_RSS_MB=512       # RSS limit per worker (MB) - REDUCE if OOM killed
+export FLAB_MALLOC_MB=512    # Malloc limit per worker (MB)
 
 # === AFL++ SPECIFIC ===
 export FLAB_AFL_LAF=1         # Enable LAF (string comparison rewriting)
