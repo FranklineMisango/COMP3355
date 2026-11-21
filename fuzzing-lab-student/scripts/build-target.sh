@@ -333,7 +333,9 @@ ossfuzz_build() {
   image="gcr.io/oss-fuzz/$project"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     echo "Building the OSS-Fuzz image for $project (this downloads a lot)..."
-    python3 oss-fuzz/infra/helper.py build_image "$project"
+    # --no-pull avoids the interactive "Pull latest base images?" prompt when
+    # running non-interactively (e.g. on AWS Spot with no TTY).
+    python3 oss-fuzz/infra/helper.py build_image --no-pull "$project"
   fi
 
   local sanitizer="address"
