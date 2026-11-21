@@ -14,6 +14,7 @@
 *.tex
 *.fdb_latexmk
 *.synctex.gz
+*.csv
 
 # Intermediate layout/formatting files
 *.bcf
