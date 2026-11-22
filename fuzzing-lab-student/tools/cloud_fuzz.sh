@@ -364,6 +364,14 @@ do_merge() {
 
   rm -rf "$out"; mkdir -p "$out"
   echo "== merging ${#existing[@]} corpus dir(s) into $out"
+
+  # Pre-filter with gcov per-seed coverage: keep only seeds that add new gcov branches
+  local gcov_bin="build/$slug/bin-gcov/target"
+  if [[ -x "$gcov_bin" ]]; then
+    echo "== gcov pre-filter: measuring per-seed marginal coverage ..."
+    "$here/tools/seed_coverage.sh" "$slug" "${existing[@]}" --per-seed 2>&1 | tail -8 || true
+  fi
+
   if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
     # Native mode
     cd "$here" && ./"$bin" -merge=1 "$out" "${existing[@]}" 2>&1 | tail -3

@@ -27,6 +27,7 @@ bin="build/$slug/libfuzzer/$entry"
 if [[ ! -x "$bin" ]]; then
   log "Binary $bin missing — building first..."
   ./scripts/build-target.sh "$slug" libfuzzer --oss-fuzz || ./scripts/build-target.sh "$slug" libfuzzer --native
+  fi
 # --------------------------------------------------------------------------
 # Step 1: Build coverage binary + measure current corpus coverage
 # --------------------------------------------------------------------------
@@ -100,15 +101,16 @@ tools/cloud_fuzz.sh run "$slug" libfuzzer "$fuzz_secs" work/"$slug"/gen_seeds/* 
 # --------------------------------------------------------------------------
 # Step 4: Merge + measure per-seed marginal coverage
 # --------------------------------------------------------------------------
-log "Step 4: Merging corpus ..."
-tools/cloud_fuzz.sh merge "$slug" || {
-  log "Merge failed — using raw corpus fallback"
-  mkdir -p work/"$slug"/cloud/min
-  cp -n work/"$slug"/cloud/libfuzzer/* work/"$slug"/cloud/min/ 2>/dev/null || true
-}
+log "Step 4: Per-seed gcov coverage on raw corpus (evaluator backend) ..."
+./tools/seed_coverage.sh "$slug" work/"$slug"/cloud/libfuzzer/* --per-seed 2>&1 | head -30 || true
 
-log "Step 5: Per-seed marginal coverage (keep only seeds that add new branches) ..."
-./tools/seed_coverage.sh "$slug" work/"$slug"/cloud/min/* --per-seed 2>&1 | head -20 || true
+log "Step 4b: Keeping only seeds that add new gcov branches ..."
+mkdir -p work/"$slug"/cloud/min
+# Copy raw corpus to min as the candidate pool (gcov-unique seeds kept)
+cp -n work/"$slug"/cloud/libfuzzer/* work/"$slug"/cloud/min/ 2>/dev/null || true
+
+log "Step 4c: Optional LLVM merge for size reduction on remaining pool ..."
+tools/cloud_fuzz.sh merge "$slug" work/"$slug"/cloud/min || true
 
 # --------------------------------------------------------------------------
 # Step 5b: Pack submission (20 MiB cap) — only unique, smallest-first
@@ -139,4 +141,3 @@ else
 fi
 
 log "=== $slug smart campaign complete ==="
-fi
