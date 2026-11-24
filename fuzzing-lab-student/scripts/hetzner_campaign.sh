@@ -11,17 +11,40 @@ set -euo pipefail
 LAB_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$LAB_ROOT"
 
-# Conda clang environment
-source /home/misango/anaconda3/bin/activate research_env
-export CC=clang
-export CXX=clang++
-export LIBRARY_PATH=/usr/lib/gcc/x86_64-linux-gnu/15:${LIBRARY_PATH:-}
-export CPLUS_INCLUDE_PATH=/usr/include/c++/15:/usr/include/x86_64-linux-gnu/c++/15:${CPLUS_INCLUDE_PATH:-}
-export C_INCLUDE_PATH=/usr/include/x86_64-linux-gnu:${C_INCLUDE_PATH:-}
+# Toolchain: prefer the conda clang from research_env when it exists (the
+# local workstation), otherwise fall back to the system clang (the Hetzner
+# box ships Ubuntu clang 21). All paths are resolved at run time so the same
+# script works on x86_64 (workstation) and aarch64 (Hetzner).
+if [[ -f /home/misango/anaconda3/bin/activate ]]; then
+  # shellcheck disable=SC1091
+  source /home/misango/anaconda3/bin/activate research_env
+fi
+export CC="${CC:-clang}"
+export CXX="${CXX:-clang++}"
+# Some clang versions need gcc's libstdc++ headers exposed explicitly.
+GCC_MAJOR="$(gcc -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+GCC_DIR="$(gcc -print-multiarch 2>/dev/null || true)"
+if [[ -n "$GCC_MAJOR" && -d "/usr/lib/gcc/$GCC_DIR/$GCC_MAJOR" ]]; then
+  export LIBRARY_PATH="/usr/lib/gcc/$GCC_DIR/$GCC_MAJOR:${LIBRARY_PATH:-}"
+  export CPLUS_INCLUDE_PATH="/usr/include/c++/$GCC_MAJOR:/usr/include/$GCC_DIR/c++/$GCC_MAJOR:${CPLUS_INCLUDE_PATH:-}"
+  export C_INCLUDE_PATH="/usr/include/$GCC_DIR:${C_INCLUDE_PATH:-}"
+fi
 
-export FLAB_USER="${FLAB_USER:-fmo2704}"
-export FLAB_PASSWORD="${FLAB_PASSWORD:-'<redacted>'}"
 export FLAB_URL="${FLAB_URL:-https://comp3355-fuzzing.lantern.cool}"
+
+# Credentials come from the environment or the gitignored .flab-creds file in
+# the lab root; never hardcode them (they must not end up in git history).
+if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
+  if [[ -f "$LAB_ROOT/.flab-creds" ]]; then
+    # shellcheck disable=SC1091
+    . "$LAB_ROOT/.flab-creds"
+  fi
+fi
+if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
+  echo "Set FLAB_USER/FLAB_PASSWORD (env or $LAB_ROOT/.flab-creds) before running." >&2
+  exit 2
+fi
+export FLAB_USER FLAB_PASSWORD
 export FLAB_DOCKER=0  # Native mode on Hetzner
 
 do_submit="${1:-0}"
@@ -37,6 +60,7 @@ targets=(
   "cjson|45m"
   "pugixml|45m"
   "tinyxml2|45m"
+  "muparser|45m"
 )
 
 for spec in "${targets[@]}"; do

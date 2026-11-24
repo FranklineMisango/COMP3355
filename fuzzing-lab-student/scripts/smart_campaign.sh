@@ -9,6 +9,15 @@ set -euo pipefail
 LAB_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$LAB_ROOT"
 
+# Credentials come from the environment or the gitignored .flab-creds file in
+# the lab root; never hardcode them (they must not end up in git history).
+if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
+  if [[ -f "$LAB_ROOT/.flab-creds" ]]; then
+    # shellcheck disable=SC1091
+    . "$LAB_ROOT/.flab-creds"
+  fi
+fi
+
 slug="${1:-}"
 fuzz_minutes="${2:-60}"
 do_submit="${3:-0}"
@@ -26,8 +35,8 @@ entry="$(python3 -c "import json;print(json.load(open('targets/$slug/manifest.js
 bin="build/$slug/libfuzzer/$entry"
 if [[ ! -x "$bin" ]]; then
   log "Binary $bin missing — building first..."
-  ./scripts/build-target.sh "$slug" libfuzzer --oss-fuzz || ./scripts/build-target.sh "$slug" libfuzzer --native
-  fi
+  ./scripts/build-target.sh "$slug" libfuzzer --native || ./scripts/build-target.sh "$slug" libfuzzer --oss-fuzz
+fi
 # --------------------------------------------------------------------------
 # Step 1: Build coverage binary + measure current corpus coverage
 # --------------------------------------------------------------------------
@@ -54,38 +63,38 @@ mkdir -p "$gen_dir"
 
 case "$slug" in
   cjson)
-    python3 tools/seedgen_cjson.py --out "$gen_dir" --count 200 2>/dev/null || true
+    python3 tools/seedgen_cjson.py --out "$gen_dir" 2>/dev/null || true
     ;;
   pugixml|tinyxml2)
-    python3 tools/seedgen_xml.py --out "$gen_dir" --count 200 2>/dev/null || true
-    python3 tools/seedgen_xml_edges.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_xml.py --out "$gen_dir" 2>/dev/null || true
+    python3 tools/seedgen_xml_edges.py --out "$gen_dir" 2>/dev/null || true
     ;;
   libjpeg-turbo)
-    python3 tools/seedgen_jpeg.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_jpeg.py --out "$gen_dir" 2>/dev/null || true
     ;;
   libsndfile)
-    python3 tools/seedgen_sndfile.py --out "$gen_dir" --count 100 2>/dev/null || true
-    python3 tools/seedgen_sndfile_meta.py --out "$gen_dir" --count 100 2>/dev/null || true
-    python3 tools/seedgen_sndfile_fields.py --out "$gen_dir" --count 100 2>/dev/null || true
-    python3 tools/seedgen_sndfile_blocks.py --out "$gen_dir" --count 100 2>/dev/null || true
-    python3 tools/seedgen_sndfile_legacy.py --out "$gen_dir" --count 100 2>/dev/null || true
-    python3 tools/seedgen_sndfile_meta2.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_sndfile.py --out "$gen_dir" 2>/dev/null || true
+    python3 tools/seedgen_sndfile_meta.py --out "$gen_dir" 2>/dev/null || true
+    python3 tools/seedgen_sndfile_fields.py --out "$gen_dir" 2>/dev/null || true
+    python3 tools/seedgen_sndfile_blocks.py --out "$gen_dir" 2>/dev/null || true
+    python3 tools/seedgen_sndfile_legacy.py --out "$gen_dir" 2>/dev/null || true
+    python3 tools/seedgen_sndfile_meta2.py --out "$gen_dir" 2>/dev/null || true
     ;;
   muparser)
-    python3 tools/seedgen_muparser.py --out "$gen_dir" --count 200 2>/dev/null || true
-    python3 tools/seedgen_muparser_deep.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_muparser.py --out "$gen_dir" 2>/dev/null || true
+    python3 tools/seedgen_muparser_deep.py --out "$gen_dir" 2>/dev/null || true
     ;;
   libvpx)
-    python3 tools/seedgen_vpx.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_vpx.py --out "$gen_dir" 2>/dev/null || true
     ;;
   libwebp)
-    python3 tools/seedgen_webp.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_webp.py --out "$gen_dir" 2>/dev/null || true
     ;;
   mpg123)
-    python3 tools/seedgen_mpg123.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_mpg123.py --out "$gen_dir" 2>/dev/null || true
     ;;
   giflib)
-    python3 tools/seedgen_giflib.py --out "$gen_dir" --count 100 2>/dev/null || true
+    python3 tools/seedgen_giflib.py --out "$gen_dir" 2>/dev/null || true
     ;;
 esac
 
@@ -96,21 +105,26 @@ log "Generated $gen_count new seed(s) for $slug"
 # --------------------------------------------------------------------------
 log "Step 3: Fuzzing $slug for ${fuzz_minutes}m (resuming corpus) ..."
 fuzz_secs=$((fuzz_minutes * 60))
-tools/cloud_fuzz.sh run "$slug" libfuzzer "$fuzz_secs" work/"$slug"/gen_seeds/* 2>&1 | tail -5 || true
+seed_args=(work/"$slug"/gen_seeds)
+if [[ -d work/"$slug"/cloud/min ]] && [[ -n "$(find work/"$slug"/cloud/min -maxdepth 1 -type f | head -1)" ]]; then
+  seed_args+=(work/"$slug"/cloud/min)
+fi
+tools/cloud_fuzz.sh run "$slug" libfuzzer "$fuzz_secs" "${seed_args[@]}" 2>&1 | tail -5 || true
 
 # --------------------------------------------------------------------------
 # Step 4: Merge + measure per-seed marginal coverage
 # --------------------------------------------------------------------------
-log "Step 4: Per-seed gcov coverage on raw corpus (evaluator backend) ..."
-./tools/seed_coverage.sh "$slug" work/"$slug"/cloud/libfuzzer/* --per-seed 2>&1 | head -30 || true
-
-log "Step 4b: Keeping only seeds that add new gcov branches ..."
+log "Step 4: Minimise the raw corpus by gcov *branch* coverage (the evaluator's metric) ..."
 mkdir -p work/"$slug"/cloud/min
-# Copy raw corpus to min as the candidate pool (gcov-unique seeds kept)
-cp -n work/"$slug"/cloud/libfuzzer/* work/"$slug"/cloud/min/ 2>/dev/null || true
+min_args=(work/"$slug"/cloud/libfuzzer work/"$slug"/gen_seeds)
+if [[ -d work/"$slug"/cloud/min ]] && [[ -n "$(find work/"$slug"/cloud/min -maxdepth 1 -type f | head -1)" ]]; then
+  min_args+=(work/"$slug"/cloud/min)
+fi
+python3 tools/gcov_min.py "$slug" work/"$slug"/cloud/min "${min_args[@]}" 2>&1 | tail -4 || \
+  { echo "== gcov_min failed; falling back to LLVM -merge=1" >&2; \
+    tools/cloud_fuzz.sh merge "$slug" work/"$slug"/cloud/min || true; }
 
-log "Step 4c: Optional LLVM merge for size reduction on remaining pool ..."
-tools/cloud_fuzz.sh merge "$slug" work/"$slug"/cloud/min || true
+log "Step 4b: done — kept $(find work/"$slug"/cloud/min -type f 2>/dev/null | wc -l) gcov-unique seeds"
 
 # --------------------------------------------------------------------------
 # Step 5b: Pack submission (20 MiB cap) — only unique, smallest-first
@@ -127,17 +141,19 @@ log "Packed $pack_count seed(s) for $slug"
 if [[ "$do_submit" == "1" ]]; then
   log "Step 6: Submitting $slug ..."
   if [[ "$pack_count" -gt 0 ]]; then
-    FLAB_USER="${FLAB_USER:-fmo2704}" FLAB_PASSWORD="${FLAB_PASSWORD:-'<redacted>'}" \
+    if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
+      log "WARN: FLAB_USER/FLAB_PASSWORD not set — add them to $LAB_ROOT/.flab-creds"
+    else
       ./scripts/submit-seeds.sh "$slug" work/"$slug"/submission/* || \
-      log "WARN: submit failed for $slug (queue busy? retry manually)"
+        log "WARN: submit failed for $slug (queue busy? retry manually)"
+    fi
   else
     log "SKIP submit: no seeds packed for $slug"
   fi
 else
   log "Step 6: Skipping submit (use --submit to actually send)"
   log "Submit manually with:"
-  log "  FLAB_USER=fmo2704 FLAB_PASSWORD='<redacted>' \\"
-  log "    ./scripts/submit-seeds.sh $slug work/$slug/submission/*"
+  log "  FLAB_USER=... FLAB_PASSWORD=... ./scripts/submit-seeds.sh $slug work/$slug/submission/*"
 fi
 
 log "=== $slug smart campaign complete ==="

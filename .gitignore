@@ -32,3 +32,6 @@
 fuzzing-lab-essential.tar.gz
 **/pem-folder/**
 /aws
+
+# Local credentials (FLAB password lives here)
+.env
