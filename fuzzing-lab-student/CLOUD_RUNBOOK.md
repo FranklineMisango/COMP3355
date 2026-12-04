@@ -4,15 +4,15 @@
 
 ```bash
 # 1. SSH to cloud
-ssh -i ~/.ssh/id_ed25519_fuzzing fmo2704@gpu2gate1.cs.hku.hk
+ssh -i ~/.ssh/id_ed25519_fuzzing <your-student-id>@gpu2gate1.cs.hku.hk
 
 # 2. One-time setup
 cd ~/codechest/fuzzing-lab-student
 chmod +x scripts/*.sh tools/*.py tools/*.sh work/*.sh
 
 # 3. Set credentials (add to ~/.bashrc for persistence)
-export FLAB_USER=fmo2704
-export FLAB_PASSWORD='<redacted>'
+export FLAB_USER=<your-student-id>
+export FLAB_PASSWORD='<your-password>'
 export FLAB_URL=https://comp3355-fuzzing.lantern.cool
 
 # 4. Native mode (no Docker) - CRITICAL for your cloud
@@ -32,7 +32,7 @@ export FLAB_MALLOC_MB=2048
 tools/cloud_fuzz.sh run libsndfile libfuzzer 8h work/libsndfile/cloud/min
 tools/cloud_fuzz.sh merge libsndfile
 tools/cloud_fuzz.sh pack libsndfile
-FLAB_USER=fmo2704 FLAB_PASSWORD='<redacted>' \
+FLAB_USER=<your-student-id> FLAB_PASSWORD='<your-password>' \
   ./scripts/submit-seeds.sh libsndfile work/libsndfile/submission/*
 
 # 7. Monitor
@@ -63,8 +63,8 @@ python3 work/flab_status.py target libsndfile
 
 ```bash
 # === REQUIRED ===
-export FLAB_USER=fmo2704
-export FLAB_PASSWORD='<redacted>'  # Single quotes! $3 expands in double quotes
+export FLAB_USER=<your-student-id>
+export FLAB_PASSWORD='<your-password>'  # Single quotes! $3 expands in double quotes
 export FLAB_URL=https://comp3355-fuzzing.lantern.cool
 
 # === MODE ===
@@ -117,7 +117,7 @@ tools/cloud_fuzz.sh merge <slug>
 tools/cloud_fuzz.sh pack <slug>
 
 # 5. Submit to evaluator
-FLAB_USER=fmo2704 FLAB_PASSWORD='<redacted>' \
+FLAB_USER=<your-student-id> FLAB_PASSWORD='<your-password>' \
   ./scripts/submit-seeds.sh <slug> work/<slug>/submission/*
 
 # 6. Monitor progress
@@ -141,7 +141,7 @@ tools/cloud_fuzz.sh merge <slug>
 
 # Pack and submit
 tools/cloud_fuzz.sh pack <slug>
-FLAB_USER=fmo2704 FLAB_PASSWORD='<redacted>' \
+FLAB_USER=<your-student-id> FLAB_PASSWORD='<your-password>' \
   ./scripts/submit-seeds.sh <slug> work/<slug>/submission/*
 ```
 
@@ -228,8 +228,8 @@ python3 work/flab_status.py queue
 
 # If stuck on 409 (busy), wait and retry
 # If 401 (auth), check password quoting: single quotes only!
-export FLAB_PASSWORD='<redacted>'  # CORRECT
-# export FLAB_PASSWORD="<redacted>"  # WRONG - expands $3
+export FLAB_PASSWORD='<your-password>'  # CORRECT
+# export FLAB_PASSWORD="<your-password>"  # WRONG - expands $3
 
 # Submit in smaller chunks if large corpus
 work/submit_parts.sh <slug> work/<slug>/split p0
@@ -359,7 +359,7 @@ for t in "${targets[@]}"; do
   tools/cloud_fuzz.sh run $slug $engine $dur
   tools/cloud_fuzz.sh merge $slug
   tools/cloud_fuzz.sh pack $slug
-  FLAB_USER=fmo2704 FLAB_PASSWORD='<redacted>' \
+  FLAB_USER=<your-student-id> FLAB_PASSWORD='<your-password>' \
     ./scripts/submit-seeds.sh $slug work/$slug/submission/*
   echo "=== Completed $slug, waiting 60s ==="
   sleep 60
@@ -391,8 +391,8 @@ tools/cloud_fuzz.sh run libsndfile libfuzzer 8h work/libsndfile/cloud/min
 ```bash
 cat >> ~/.bashrc << 'EOF'
 # Fuzzing Lab Config
-export FLAB_USER=fmo2704
-export FLAB_PASSWORD='<redacted>'
+export FLAB_USER=<your-student-id>
+export FLAB_PASSWORD='<your-password>'
 export FLAB_URL=https://comp3355-fuzzing.lantern.cool
 export FLAB_DOCKER=0
 export FLAB_WORKERS=8
@@ -421,11 +421,11 @@ source ~/.bashrc
 ```bash
 # After campaigns, sync these back:
 scp -i ~/.ssh/id_ed25519_fuzzing \
-  fmo2704@gpu2gate1.cs.hku.hk:~/codechest/fuzzing-lab-student/work/*/cloud/min/ \
+  <your-student-id>@gpu2gate1.cs.hku.hk:~/codechest/fuzzing-lab-student/work/*/cloud/min/ \
   ./fuzzing-lab-student/work/
 
 scp -i ~/.ssh/id_ed25519_fuzzing \
-  fmo2704@gpu2gate1.cs.hku.hk:~/codechest/fuzzing-lab-student/work/*/submission/ \
+  <your-student-id>@gpu2gate1.cs.hku.hk:~/codechest/fuzzing-lab-student/work/*/submission/ \
   ./fuzzing-lab-student/work/
 ```
 
@@ -435,7 +435,7 @@ scp -i ~/.ssh/id_ed25519_fuzzing \
 
 | Pitfall | Solution |
 |---------|----------|
-| Double-quoted password | Use **single quotes**: `'<redacted>'` |
+| Double-quoted password | Use **single quotes**: `'<your-password>'` |
 | Forgetting `FLAB_DOCKER=0` | Set it! Default is 1 (Docker) |
 | Submitting unmerged corpus | Always `merge` → `pack` → submit |
 | Running multiple campaigns simultaneously | Queue is single-slot per student |

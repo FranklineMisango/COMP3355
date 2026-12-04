@@ -365,18 +365,22 @@ do_merge() {
   rm -rf "$out"; mkdir -p "$out"
   echo "== merging ${#existing[@]} corpus dir(s) into $out"
 
-  # Pre-filter with gcov per-seed coverage: keep only seeds that add new gcov branches
-  local gcov_bin="build/$slug/bin-gcov/target"
-  if [[ -x "$gcov_bin" ]]; then
-    echo "== gcov pre-filter: measuring per-seed marginal coverage ..."
-    "$here/tools/seed_coverage.sh" "$slug" "${existing[@]}" --per-seed 2>&1 | tail -8 || true
-  fi
-
-  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
-    # Native mode
-    cd "$here" && ./"$bin" -merge=1 "$out" "${existing[@]}" 2>&1 | tail -3
+  # The evaluator scores gcov *branch* coverage, so minimise by that metric
+  # first. libFuzzer's -merge=1 minimises by edge coverage, which can keep two
+  # seeds that reach the same branch and waste the 20 MiB budget. gcov_min.py
+  # builds the one-shot gcov binary where a recipe exists and falls back to
+  # -merge=1 for container-only targets (libvpx, libwebp, mpg123, ...).
+  if python3 tools/gcov_min.py "$slug" "$out" "${existing[@]}" 2>&1 | tail -4; then
+    echo "== gcov branch-minimised into $out"
   else
-    in_env "cd /work && ./$bin -merge=1 '$out' $(printf '%q ' "${existing[@]}")" 2>&1 | tail -3
+    echo "== gcov_min unavailable; falling back to libFuzzer -merge=1 (edges)" >&2
+    rm -rf "$out"; mkdir -p "$out"
+    if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+      # Native mode
+      cd "$here" && ./"$bin" -merge=1 "$out" "${existing[@]}" 2>&1 | tail -3
+    else
+      in_env "cd /work && ./$bin -merge=1 '$out' $(printf '%q ' "${existing[@]}")" 2>&1 | tail -3
+    fi
   fi
   echo "== merged corpus: $(find "$out" -maxdepth 1 -type f | wc -l) file(s), \
 $(du -sb "$out" | cut -f1) bytes"

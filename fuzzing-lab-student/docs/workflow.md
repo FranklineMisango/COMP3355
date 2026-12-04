@@ -69,9 +69,9 @@ against) is refreshed **once every 6 hours** — see
 the website.
 
 ```text
-target_score = 0.70 * branch coverage (%)
-             + 0.15 * new coverage (%)     # not in the frozen baseline
-             + 0.15 * branch uniqueness (%) # only you found it
+target_score = 0.6  * branch coverage (%)
+             + 1.0  * new coverage (%)     # not in the frozen baseline
+             + 1.5  * branch uniqueness (%) # only you found it
              + bug bonus
 final_score  = sum of target_score over all targets
 ```

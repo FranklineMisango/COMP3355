@@ -27,7 +27,7 @@ submit ──► queue ──► worker evaluates each seed ──► rows writt
 | Knob | Default | Meaning |
 |---|---|---|
 | `FLAB_LEADERBOARD_HOURS` | `6` | period between two leaderboard updates |
-| `FLAB_WEIGHT_COVERAGE` / `FLAB_WEIGHT_NEW_COVERAGE` / `FLAB_WEIGHT_UNIQUENESS` | `0.70` / `0.15` / `0.15` | composite weights |
+| `FLAB_WEIGHT_COVERAGE` / `FLAB_WEIGHT_NEW_COVERAGE` / `FLAB_WEIGHT_UNIQUENESS` | `0.6` / `1.0` / `1.5` | composite weights |
 | `FLAB_EVAL_TIMEOUT` | `600` | wall-clock ceiling for one seed, in seconds |
 | `FLAB_ASAN_ENABLED` | `1` | run the AddressSanitizer pass |
 | `FLAB_BUG_AWARD` | `10` | points per bug the tutor confirms (sanitizer findings are candidates only) |
@@ -86,7 +86,7 @@ Uniqueness used to be a single number; it is now split in two:
 | uniqueness | all students | follows the class, snapshotted at each update |
 | bugs | the ASan/UBSan findings of your seeds | at every update |
 
-`composite = 0.70 × coverage + 0.15 × new coverage + 0.15 × uniqueness + bugs`
+`composite = 0.6 × coverage + 1.0 × new coverage + 1.5 × uniqueness + bugs`
 and `final = Σ composite`. Submissions that are still queued or running are
 shown as `(+N in the queue)` in *My score* but are not part of the snapshot.
 
@@ -175,7 +175,7 @@ composite:
 | source | the latest `leaderboard_snapshots` / `leaderboard_scores` row | `student_summary()` recomputed on the spot |
 | moves | when the leaderboard is refreshed (`FLAB_LEADERBOARD_HOURS`, default 6 h) | after every evaluation (cached for `FLAB_LIVE_CACHE_SECONDS`, default 5 s) |
 | decides | `final` and the rank in the ranking table | nothing: it is labelled *unpublished* |
-| formula | `composite = 0.70·coverage + 0.15·new + 0.15·unique + bugs` | identical, against the **same frozen baseline** |
+| formula | `composite = 0.6·coverage + 1.0·new + 1.5·unique + bugs` | identical, against the **same frozen baseline** |
 
 Consequences worth knowing:
 

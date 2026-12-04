@@ -26,9 +26,19 @@ export AWS_DEFAULT_REGION="$REGION"
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o BatchMode=yes -i "$KEY_FILE")
 REMOTE="ubuntu@$PUBLIC_IP"
 
-# Credentials — edit if needed
-export FLAB_USER="${FLAB_USER:-fmo2704}"
-export FLAB_PASSWORD="${FLAB_PASSWORD:-'<redacted>'}"
+# Credentials come from the environment or the gitignored .flab-creds file in
+# the lab root; never hardcode them (they must not end up in git history).
+if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
+  if [[ -f "$LAB_ROOT/.flab-creds" ]]; then
+    # shellcheck disable=SC1091
+    . "$LAB_ROOT/.flab-creds"
+  fi
+fi
+if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
+  echo "Set FLAB_USER/FLAB_PASSWORD (env or $LAB_ROOT/.flab-creds) before running." >&2
+  exit 2
+fi
+export FLAB_USER FLAB_PASSWORD
 
 targets=(tinyxml2 giflib libjpeg-turbo libsndfile libvpx mpg123 muparser libwebp)
 
