@@ -34,13 +34,13 @@ export FLAB_USER FLAB_PASSWORD
 do_submit=0
 fuzz_minutes=30
 skip_verify=0
-for arg in "$@"; do
-  case "$arg" in
-    --submit)       do_submit=1 ;;
-    --skip-verify)  skip_verify=1 ;;
-    --fuzz-minutes) shift; fuzz_minutes="${1:-30}" ;;
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --submit)       do_submit=1; shift ;;
+    --skip-verify)  skip_verify=1; shift ;;
+    --fuzz-minutes) fuzz_minutes="${2:-30}"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
-  shift
 done
 
 # Hetzner box: 2 cores / ~3.7 GiB — keep the fuzzers well inside the RAM.
@@ -104,11 +104,11 @@ submit_slug() { # submit_slug <slug> — retry while the single-slot queue is bu
 log "=== Phase 3: smart campaigns ==="
 for slug in "${TARGETS[@]}"; do
   log "--- campaign start: $slug (${fuzz_minutes}m) ---"
+  # Pass 0 so smart_campaign packs without submitting; submit_slug handles
+  # single-slot queue retries cleanly without submitting the same batch twice.
+  bash scripts/smart_campaign.sh "$slug" "$fuzz_minutes" 0 2>&1 | tee -a "$LOG" || true
   if [[ "$do_submit" == "1" ]]; then
-    bash scripts/smart_campaign.sh "$slug" "$fuzz_minutes" 1 2>&1 | tee -a "$LOG" || true
     submit_slug "$slug"
-  else
-    bash scripts/smart_campaign.sh "$slug" "$fuzz_minutes" 0 2>&1 | tee -a "$LOG" || true
   fi
   log "--- campaign done: $slug ---"
 done
@@ -163,7 +163,8 @@ for slug in "${TARGETS[@]}"; do
   done
   n=$(find "$corpus" -maxdepth 1 -type f | wc -l)
   log "hunting $slug: $n seed(s), 600s, 2 workers"
-  UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  halt_ubsan="${FLAB_UBSAN_HALT:-0}"
+  UBSAN_OPTIONS="halt_on_error=$halt_ubsan:print_stacktrace=1" \
   ASAN_OPTIONS=abort_on_error=1:detect_leaks=0:allocator_may_return_null=1 \
     ./"$bin" "$corpus" -fork="$FLAB_WORKERS" -max_total_time=600 \
     -use_value_profile=1 -max_len="$FLAB_MAX_LEN" \

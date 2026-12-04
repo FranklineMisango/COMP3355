@@ -132,13 +132,15 @@ ensure_source() {
 }
 
 build_target() {
-  local slug="$1" entry bin
+  local slug="$1" entry bin cand
   entry="$(manifest_entry "$slug")"
   bin="build/$slug/libfuzzer/$entry"
-  if [[ -x "$bin" ]]; then
-    log "  Binary already built: $bin"
-    return 0
-  fi
+  for cand in "$bin" "${bin}2" "${bin}_exec" "${bin}_copy"; do
+    if [[ -x "$cand" ]]; then
+      log "  Binary already built: $cand"
+      return 0
+    fi
+  done
   ensure_source "$slug"
   log "  Building $slug (native) ..."
   if ./scripts/build-target.sh "$slug" libfuzzer --native 2>&1 | tail -5; then
@@ -180,12 +182,13 @@ run_bughunt() {
     for d in "work/$slug/cloud/min" "work/$slug/submission" "targets/$slug/seeds"; do
       [[ -d "$d" ]] && find "$d" -maxdepth 1 -type f -exec cp -n {} "$corpus/" \; 2>/dev/null || true
     done
-    ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:symbolize=1:allocator_may_return_null=1" \
-    UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=0" \
+    local halt_ubsan="${FLAB_UBSAN_HALT:-0}"
+    ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1:allocator_may_return_null=1" \
+    UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=$halt_ubsan" \
       ./"$bin" "$corpus" -max_total_time="$(( ${dur%m} * 60 ))" \
         -ignore_crashes=1 -ignore_ooms=1 -ignore_timeouts=1 \
         -rss_limit_mb="$FLAB_RSS_MB" -malloc_limit_mb="$FLAB_MALLOC_MB" \
-        -artifact_prefix="$arts/" -print_final_stats=1 2>&1 | tail -6 || true
+        -artifact_prefix="$arts/" -print_final_stats=1 2>&1 | tail -6 || log "  WARN: bug-hunt run exited non-zero for $slug"
   fi
 
   local n; n=$(find "$arts" -type f 2>/dev/null | wc -l)
@@ -235,21 +238,25 @@ for spec in "${targets[@]}"; do
     continue
   fi
 
-  # 2. Fuzz (libFuzzer, resumes existing corpus)
+  # 2. Fuzz (libFuzzer / FuzzTest, resumes existing corpus)
   log "  Fuzzing $slug for $dur (resuming corpus) ..."
-  tools/cloud_fuzz.sh run "$slug" libfuzzer "$dur" 2>&1 | tail -5 || true
+  if ! tools/cloud_fuzz.sh run "$slug" libfuzzer "$dur" 2>&1 | tail -5; then
+    log "  WARN: fuzz run failed for $slug (continuing with existing corpus)"
+  fi
 
   # 3. Merge
   log "  Merging $slug ..."
-  tools/cloud_fuzz.sh merge "$slug" 2>&1 | tail -3 || {
-    log "  merge failed; copying raw corpus as fallback"
-    mkdir -p work/"$slug"/cloud/min
-    cp -n work/"$slug"/cloud/libfuzzer/* work/"$slug"/cloud/min/ 2>/dev/null || true
-  }
+  if ! tools/cloud_fuzz.sh merge "$slug" 2>&1 | tail -3; then
+    log "  WARN: merge failed for $slug; copying raw corpus as fallback"
+    mkdir -p "work/$slug/cloud/min"
+    cp -n "work/$slug/cloud/libfuzzer/"* "work/$slug/cloud/min/" 2>/dev/null || true
+  fi
 
   # 4. Pack
   log "  Packing $slug ..."
-  FLAB_USER= FLAB_PASSWORD= tools/cloud_fuzz.sh pack "$slug" 2>&1 | tail -2 || true
+  if ! FLAB_USER= FLAB_PASSWORD= tools/cloud_fuzz.sh pack "$slug" 2>&1 | tail -2; then
+    log "  WARN: pack failed for $slug"
+  fi
   local_pack_count=$(find "work/$slug/submission" -type f 2>/dev/null | wc -l)
   log "  Packed $local_pack_count seed(s) for $slug"
 

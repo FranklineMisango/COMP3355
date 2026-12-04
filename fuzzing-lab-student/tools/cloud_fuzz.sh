@@ -84,11 +84,40 @@ in_env() {
 # --------------------------------------------------------------------------
 run_libfuzzer() {
   local slug="$1" secs="$2"; shift 2
-  local entry workers corpus bin
-  entry="$(manifest_field "$slug" entry)"; entry="${entry%%@*}"
+  local raw_entry entry test_name workers corpus bin
+  raw_entry="$(manifest_field "$slug" entry)"
+  entry="${raw_entry%%@*}"
+  test_name=""
+  [[ "$raw_entry" == *"@"* ]] && test_name="${raw_entry#*@}"
   bin="build/$slug/libfuzzer/$entry"
   corpus="work/$slug/cloud/libfuzzer"
   workers="${FLAB_WORKERS:-$(nproc)}"
+
+  # FuzzTest targets (manifest entry contains @TestSuite.TestName) cannot be
+  # driven with libFuzzer flags like -fork=...; run FuzzTest mode instead.
+  if [[ -n "$test_name" ]]; then
+    local ft_bin=""
+    for cand in "$bin" "${bin}2" "${bin}_exec" "${bin}_copy"; do
+      if [[ -x "$cand" ]]; then ft_bin="$cand"; break; fi
+    done
+    [[ -n "$ft_bin" ]] || die "no executable FuzzTest binary found for $slug at $bin"
+    mkdir -p "$corpus" "work/$slug/cloud/fuzztest-db"
+    local d
+    for d in "targets/$slug/seeds" "$@"; do
+      [[ -d "$d" ]] || continue
+      find "$d" -maxdepth 1 -type f -exec cp -n {} "$corpus/" \; 2>/dev/null || true
+    done
+    echo "== $slug/fuzztest ($test_name): ${secs}s, db work/$slug/cloud/fuzztest-db"
+    local ft_cmd="cd '$here' && ASAN_OPTIONS='detect_leaks=0:allocator_may_return_null=1' ./'$ft_bin' --fuzz='$test_name' --fuzz_for='${secs}s' --corpus_database='work/$slug/cloud/fuzztest-db'"
+    if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+      bash -c "$ft_cmd" || true
+    else
+      in_env "cd /work && ASAN_OPTIONS='detect_leaks=0:allocator_may_return_null=1' ./'$ft_bin' --fuzz='$test_name' --fuzz_for='${secs}s' --corpus_database='work/$slug/cloud/fuzztest-db'" || true
+    fi
+    find "work/$slug/cloud/fuzztest-db" -path '*/coverage/*' -type f -exec cp -n {} "$corpus/" \; 2>/dev/null || true
+    echo "== corpus now: $(find "$corpus" -maxdepth 1 -type f | wc -l) file(s), $(du -sh "$corpus" | cut -f1)"
+    return 0
+  fi
 
   [[ -x "$bin" ]] || die "$bin missing — run ./scripts/build-target.sh $slug libfuzzer"
 
@@ -165,9 +194,13 @@ build_afl() {
     ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
     make -j$jobs src/libsndfile.la >/dev/null
     mkdir -p "$here/build/$slug/afl"
+    # NOTE: Do NOT link external codec libs (-lFLAC -lmp3lame -lmpg123 -lvorbisenc
+    # -lvorbis -logg -lopus). The static libsndfile.a already contains the codec
+    # support that was auto-detected by configure; hard-coding them breaks ASan/UBSan
+    # because system libraries aren't built with sanitizers.
     afl-clang-fast++ -O1 -g -std=c++11 -I include -I src -I ossfuzz \
       ossfuzz/$entry.cc src/.libs/libsndfile.a \
-      /usr/lib/afl/libAFLDriver.a -lFLAC -lmp3lame -lmpg123 -lvorbisenc -lvorbis -logg -lopus -lm -o "$here/build/$slug/afl/$entry"
+      /usr/lib/afl/libAFLDriver.a -lm -o "$here/build/$slug/afl/$entry"
   else
     in_env "set -e
 cd /work/$src
@@ -181,9 +214,13 @@ export CFLAGS='-O1 -g -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fno-omit-frame-
 ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
 make -j$jobs src/libsndfile.la >/dev/null
 mkdir -p /work/build/$slug/afl
+    # NOTE: Do NOT link external codec libs (-lFLAC -lmp3lame -lmpg123 -lvorbisenc
+    # -lvorbis -logg -lopus). The static libsndfile.a already contains the codec
+    # support that was auto-detected by configure; hard-coding them breaks ASan/UBSan
+    # because system libraries aren't built with sanitizers.
 afl-clang-fast++ -O1 -g -std=c++11 -I include -I src -I ossfuzz \\
   ossfuzz/$entry.cc src/.libs/libsndfile.a \\
-  /usr/lib/afl/libAFLDriver.a -lFLAC -lmp3lame -lmpg123 -lvorbisenc -lvorbis -logg -lopus -lm -o /work/build/$slug/afl/$entry
+  /usr/lib/afl/libAFLDriver.a -lm -o /work/build/$slug/afl/$entry
 " || {
     # The image's AFL++ 4.09c drives clang 17, whose verifier rejects the
     # instrumentation pass on src/GSM610/long_term.c ("Instruction does not
@@ -261,44 +298,58 @@ build_ubsan() {
   [[ -d "$src" ]] || die "run ./scripts/fetch-sources.sh $slug first"
 
   echo "== building $slug with address+undefined sanitisers (jobs=$jobs)"
+  local cflags='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined'
   if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
-    # Native mode
-    cd "$here/$src" && set -e
-    export CC=clang CXX=clang++
-    export CFLAGS='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined'
-    export CXXFLAGS="$CFLAGS"
-    [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
-    ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null 2>&1
-    make -j$jobs src/libsndfile.la >/dev/null
+    # Native mode: match scripts/build-target.sh and upstream ossfuzz/ossfuzz.sh
+    # so configure auto-detects whatever codec libraries are actually installed.
+    # NOTE: Do NOT link external codec libs (-lFLAC -lmp3lame -lmpg123 -lvorbisenc
+    # -lvorbis -logg -lopus) here. The configure script auto-detects what's
+    # available; hard-coding them breaks ASan+UBSan because the system libraries
+    # aren't built with sanitizers and will mask/crash on sanitizer init.
+    (
+      cd "$here/$src"
+      export CC="${CC:-clang}" CXX="${CXX:-clang++}"
+      export CFLAGS="$cflags" CXXFLAGS="$cflags"
+      export LDFLAGS="-fsanitize=address,undefined"
+      export LIB_FUZZING_ENGINE="-fsanitize=fuzzer"
+      [[ -x ./configure ]] || autoreconf -vif >/dev/null 2>&1
+      [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
+      ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
+      make -j"$jobs" src/libsndfile.la >/dev/null
+      make -j"$jobs" "ossfuzz/$entry" >/dev/null
+    )
     mkdir -p "$here/build/$slug/ubsan"
-    clang++ -O1 -g -fsanitize=fuzzer,address,undefined -I include -I src -I ossfuzz \
-      ossfuzz/$entry.cc src/.libs/libsndfile.a -lFLAC -lmp3lame -lmpg123 -lvorbisenc -lvorbis -logg -lopus -lm \
-      -o "$here/build/$slug/ubsan/$entry"
+    cp "$here/$src/ossfuzz/$entry" "$here/build/$slug/ubsan/$entry"
   else
     in_env "set -e
 cd /work/$src
 export CC=clang CXX=clang++
-export CFLAGS='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined'
+export CFLAGS='$cflags'
 export CXXFLAGS=\"\$CFLAGS\"
+export LDFLAGS='-fsanitize=address,undefined'
+export LIB_FUZZING_ENGINE='-fsanitize=fuzzer'
+[[ -x ./configure ]] || autoreconf -vif >/dev/null 2>&1
 [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
-./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null 2>&1
+./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
 make -j$jobs src/libsndfile.la >/dev/null
+make -j$jobs ossfuzz/$entry >/dev/null
 mkdir -p /work/build/$slug/ubsan
-clang++ -O1 -g -fsanitize=fuzzer,address,undefined -I include -I src -I ossfuzz \\
-  ossfuzz/$entry.cc src/.libs/libsndfile.a -lFLAC -lmp3lame -lmpg123 -lvorbisenc -lvorbis -logg -lopus -lm \\
-  -o /work/build/$slug/ubsan/$entry
+cp ossfuzz/$entry /work/build/$slug/ubsan/$entry
 " || die "sanitizer build failed"
   fi
 }
 
 run_bugs() {
   local slug="$1" secs="$2"; shift 2
-  local entry workers bin corpus arts
+  local entry workers bin corpus arts halt_ubsan
   entry="$(manifest_field "$slug" entry)"; entry="${entry%%@*}"
   bin="build/$slug/ubsan/$entry"
   corpus="work/$slug/cloud/bugs-corpus"
   arts="work/$slug/cloud/bugs"
   workers="${FLAB_WORKERS:-$(nproc)}"
+  # Default halt_on_error=0 so harmless UBSan hits do not mask real ASan memory
+  # safety crashes; set FLAB_UBSAN_HALT=1 to capture UBSan-only artifacts too.
+  halt_ubsan="${FLAB_UBSAN_HALT:-0}"
 
   [[ -x "$bin" ]] || build_ubsan "$slug"
 
@@ -309,17 +360,17 @@ run_bugs() {
     find "$d" -maxdepth 1 -type f -exec cp -n {} "$corpus/" \; 2>/dev/null || true
   done
 
-  echo "== $slug/ubsan: ${workers} worker(s), ${secs}s, corpus $corpus"
+  echo "== $slug/ubsan: ${workers} worker(s), ${secs}s, halt_ubsan=$halt_ubsan, corpus $corpus"
   if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
     # Native mode
-    cd "$here" && UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
+    cd "$here" && UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=$halt_ubsan" \
     ASAN_OPTIONS='abort_on_error=1:detect_leaks=0:allocator_may_return_null=1' \
     ./"$bin" "$corpus" -fork=$workers -max_total_time=$secs -use_value_profile=1 \
       -rss_limit_mb=${FLAB_RSS_MB:-2048} -malloc_limit_mb=${FLAB_MALLOC_MB:-1024} \
       -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
       -artifact_prefix="$arts/" -print_final_stats=1 2>&1 | tail -4 || true
   else
-    in_env "cd /work && UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
+    in_env "cd /work && UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=$halt_ubsan' \
 ASAN_OPTIONS='abort_on_error=1:detect_leaks=0:allocator_may_return_null=1' \
 ./$bin '$corpus' -fork=$workers -max_total_time=$secs -use_value_profile=1 \
   -rss_limit_mb=4096 -malloc_limit_mb=2048 \
@@ -343,45 +394,99 @@ ASAN_OPTIONS='abort_on_error=1:detect_leaks=0:allocator_may_return_null=1' \
 # --------------------------------------------------------------------------
 do_merge() {
   local slug="$1"; shift
-  local entry bin out
-  entry="$(manifest_field "$slug" entry)"; entry="${entry%%@*}"
+  local raw_entry entry bin out tmp_out
+  raw_entry="$(manifest_field "$slug" entry)"
+  entry="${raw_entry%%@*}"
   bin="build/$slug/libfuzzer/$entry"
   out="work/$slug/cloud/min"
-  [[ -x "$bin" ]] || die "$bin missing"
 
   local dirs=("$@")
   if (( ${#dirs[@]} == 0 )); then
-    dirs=(work/"$slug"/cloud/libfuzzer "work/$slug/fmt5" "work/$slug/fmt4" \
-          work/"$slug"/fmt3 work/"$slug"/fmt work/"$slug"/meta4)
+    dirs=(
+      "targets/$slug/seeds"
+      "work/$slug/cloud/libfuzzer"
+      "work/$slug/cloud/min"
+      "work/$slug/gen"
+      "work/$slug/gen_seeds"
+      "work/$slug/gen_deep"
+      "work/$slug/deep"
+      "work/$slug/gen-edges"
+      "work/$slug/gen_legacy"
+      "work/$slug/gen_meta"
+      "work/$slug/gen_meta2"
+      "work/$slug/corpus-alt"
+      "work/$slug/corpus-hunt"
+      "work/$slug/local_runs/new_submission"
+      "work/$slug/local_runs/merged"
+      "work/$slug/fmt5"
+      "work/$slug/fmt4"
+      "work/$slug/fmt3"
+      "work/$slug/fmt"
+      "work/$slug/meta4"
+    )
     # every AFL queue, whatever its instance name
     while IFS= read -r q; do dirs+=("$(dirname "$q")"); done \
       < <(find "work/$slug/cloud/afl/out" -maxdepth 3 -name queue -type d 2>/dev/null)
   fi
   local existing=()
   local d
-  for d in "${dirs[@]}"; do [[ -d "$d" ]] && existing+=("$d"); done
+  for d in "${dirs[@]}"; do
+    if [[ -d "$d" ]] && [[ -n "$(find "$d" -maxdepth 1 -type f -print -quit 2>/dev/null)" ]]; then
+      existing+=("$d")
+    fi
+  done
   (( ${#existing[@]} )) || die "no corpus directories to merge"
 
-  rm -rf "$out"; mkdir -p "$out"
+  # Stage into a temp directory so existing cloud/min is preserved while read.
+  tmp_out="${out}.tmp.$$"
+  rm -rf "$tmp_out"; mkdir -p "$tmp_out"
   echo "== merging ${#existing[@]} corpus dir(s) into $out"
 
-  # The evaluator scores gcov *branch* coverage, so minimise by that metric
-  # first. libFuzzer's -merge=1 minimises by edge coverage, which can keep two
-  # seeds that reach the same branch and waste the 20 MiB budget. gcov_min.py
-  # builds the one-shot gcov binary where a recipe exists and falls back to
-  # -merge=1 for container-only targets (libvpx, libwebp, mpg123, ...).
-  if python3 tools/gcov_min.py "$slug" "$out" "${existing[@]}" 2>&1 | tail -4; then
-    echo "== gcov branch-minimised into $out"
+  if [[ "$raw_entry" == *"@"* ]]; then
+    # FuzzTest targets do not support libFuzzer -merge=1; deduplicate by hash.
+    python3 - "$tmp_out" "${existing[@]}" <<'PY'
+import hashlib, shutil, sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+seen = set()
+count = 0
+for d in sys.argv[2:]:
+    p = Path(d)
+    for f in sorted(p.iterdir()):
+        if not f.is_file():
+            continue
+        data = f.read_bytes()
+        h = hashlib.sha256(data).digest()
+        if h in seen:
+            continue
+        seen.add(h)
+        shutil.copy2(f, out / f"seed-{count:05d}.bin")
+        count += 1
+print(f"deduplicated {count} unique FuzzTest seed(s)")
+PY
   else
-    echo "== gcov_min unavailable; falling back to libFuzzer -merge=1 (edges)" >&2
-    rm -rf "$out"; mkdir -p "$out"
-    if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
-      # Native mode
-      cd "$here" && ./"$bin" -merge=1 "$out" "${existing[@]}" 2>&1 | tail -3
+    [[ -x "$bin" ]] || die "$bin missing"
+    # The evaluator scores gcov *branch* coverage, so minimise by that metric
+    # first. libFuzzer's -merge=1 minimises by edge coverage, which can keep two
+    # seeds that reach the same branch and waste the 20 MiB budget. gcov_min.py
+    # builds the one-shot gcov binary where a recipe exists and falls back to
+    # -merge=1 for container-only targets (libvpx, libwebp, mpg123, ...).
+    if python3 tools/gcov_min.py "$slug" "$tmp_out" "${existing[@]}" 2>&1 | tail -4; then
+      echo "== gcov branch-minimised into $out"
     else
-      in_env "cd /work && ./$bin -merge=1 '$out' $(printf '%q ' "${existing[@]}")" 2>&1 | tail -3
+      echo "== gcov_min unavailable; falling back to libFuzzer -merge=1 (edges)" >&2
+      rm -rf "$tmp_out"; mkdir -p "$tmp_out"
+      if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+        cd "$here" && ./"$bin" -merge=1 "$tmp_out" "${existing[@]}" 2>&1 | tail -3
+      else
+        in_env "cd /work && ./$bin -merge=1 '$tmp_out' $(printf '%q ' "${existing[@]}")" 2>&1 | tail -3
+      fi
     fi
   fi
+
+  rm -rf "$out"
+  mv "$tmp_out" "$out"
   echo "== merged corpus: $(find "$out" -maxdepth 1 -type f | wc -l) file(s), \
 $(du -sb "$out" | cut -f1) bytes"
 }
@@ -396,27 +501,39 @@ do_pack() {
   local out="work/$slug/submission"
   [[ -d "$src" ]] || die "$src missing — run the merge step first"
 
-  rm -rf "$out"; mkdir -p "$out"
-  local limit=$((20 * 1024 * 1024)) total=0 count=0
-  local tmp; tmp=$(mktemp)
-  # md5 | size | path, smallest first
-  find "$src" -maxdepth 1 -type f -size +0c -printf '%s %p\n' | sort -n |
-    while read -r size path; do printf '%s %s\n' "$(md5sum "$path" | cut -d' ' -f1)" "$path"; done > "$tmp"
+  local tmp_out="${out}.tmp.$$"
+  rm -rf "$tmp_out"; mkdir -p "$tmp_out"
 
-  local seen_file; seen_file=$(mktemp)
-  while read -r sum path; do
-    grep -qx "$sum" "$seen_file" && continue
-    local size; size=$(stat -c %s "$path")
-    (( total + size > limit )) && break
-    echo "$sum" >> "$seen_file"
-    total=$(( total + size )); count=$(( count + 1 ))
-    printf -v name 'seed-%04d.bin' "$count"
-    cp "$path" "$out/$name"
-  done < "$tmp"
-  rm -f "$tmp" "$seen_file"
+  python3 - "$slug" "$src" "$tmp_out" <<'PY'
+import hashlib, shutil, sys
+from pathlib import Path
 
-  printf 'packed %d unique seed(s), %d bytes (%.2f MiB of 20 MiB) into %s\n' \
-    "$count" "$total" "$(awk -v b="$total" 'BEGIN{printf "%.2f", b/1048576}')" "$out"
+slug, src_dir, out_dir = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+limit = 20 * 1024 * 1024
+files = [f for f in src_dir.iterdir() if f.is_file() and f.stat().st_size > 0]
+files.sort(key=lambda f: (f.stat().st_size, f.name))
+
+seen = set()
+total = 0
+count = 0
+for f in files:
+    data = f.read_bytes()
+    h = hashlib.sha256(data).digest()
+    if h in seen:
+        continue
+    size = len(data)
+    if total + size > limit:
+        break
+    seen.add(h)
+    total += size
+    count += 1
+    shutil.copy2(f, out_dir / f"seed-{count:04d}.bin")
+
+print(f"packed {count} unique seed(s), {total} bytes ({total / 1048576:.2f} MiB of 20 MiB) into work/{slug}/submission")
+PY
+
+  rm -rf "$out"
+  mv "$tmp_out" "$out"
   echo "submit with:"
   echo "  FLAB_USER=... FLAB_PASSWORD=... ./scripts/submit-seeds.sh $slug $out/*"
 }

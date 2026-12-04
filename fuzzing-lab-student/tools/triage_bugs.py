@@ -66,11 +66,15 @@ def error_verdict(text: str) -> tuple[str, str]:
     for pat in (
         r"ERROR: AddressSanitizer: ([A-Za-z0-9 _-]+)",
         r"AddressSanitizer: ([A-Za-z0-9 _-]+)",
-        r"runtime error: ([A-Za-z0-9 _-]+)",
+        r"runtime error: ([^\n:]+)",
     ):
         m = re.search(pat, text)
         if m:
             etype = m.group(1).strip()
+            if "outside the range of representable values" in etype:
+                etype = "float-cast-overflow"
+            elif ":" in etype:
+                etype = etype.split(":", 1)[0].strip()
             if ASAN_TYPES.search(etype) or ASAN_TYPES.search(text[:2000]):
                 return ("confirmable", etype)
             if UBSAN_TYPES.search(etype) or "runtime error:" in text:
