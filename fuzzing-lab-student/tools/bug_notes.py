@@ -70,7 +70,41 @@ NOTES = {
             "INT_MIN / -1 case for the same reason, but UnaryMinus does not. Fix: throw "
             "ecDOMAIN_ERROR when `Round(v) == INT_MIN`.\n\n" + _HARNESS),
     },
+    "muparser:muParserBase.cpp:1154": {
+        "title": "floating-point division by zero in ParserBase::ParseCmdCodeBulk() (cmDIV)",
+        "root_cause": (
+            "In `ParserBase::ParseCmdCodeBulk()` (`src/muParserBase.cpp:1154`), `case cmDIV` "
+            "executes `stack[sidx] /= stack[1 + sidx]` without checking whether the divisor "
+            "`stack[1 + sidx]` is `0.0`. (`ParserByteCode::ConstantFolding()` explicitly "
+            "skips folding when `y == 0` at `src/muParserBytecode.cpp:176`, deferring it to "
+            "runtime.)\n\n"
+            "Note: `value_type` is `double` here, so division by `0.0` produces IEEE-754 "
+            "`±inf`/`NaN` on x86/ARM64 rather than trapping; UBSan only flags it under "
+            "`-fsanitize=float-divide-by-zero`. Treat this as lower priority than the "
+            "`ConstantFolding` and `ParserInt` overflow defects.\n\n" + _HARNESS),
+    },
 }
+
+_BYTECODE_LOGIC_NOTE = {
+    "title": "float-cast-overflow and wrong constant folding in ParserByteCode::ConstantFolding() (cmLAND/cmLOR)",
+    "root_cause": (
+        "In `ParserByteCode::ConstantFolding()` (`src/muParserBytecode.cpp:163-164`), "
+        "`case cmLAND` computes `x = (int)x && (int)y;` and `case cmLOR` computes "
+        "`x = (int)x || (int)y;`, casting constant `double` (`value_type`) operands to `int`. "
+        "By contrast, runtime evaluation in `ParserBase::ParseCmdCodeBulk()` "
+        "(`src/muParserBase.cpp:1156-1157`) evaluates `stack[sidx] && stack[sidx + 1]` and "
+        "`stack[sidx] || stack[sidx + 1]` directly on `value_type` without an `(int)` cast.\n\n"
+        "This causes two bugs: (1) `float-cast-overflow` undefined behavior whenever a constant "
+        "operand is outside `[INT_MIN, INT_MAX]` or is `NaN`/`inf`, and (2) silent miscompilation "
+        "of fractional constants (e.g., `0.5 && 1` constant-folds to `0` because `(int)0.5 == 0`, "
+        "disagreeing with runtime evaluation).\n\n"
+        "Note: `src/muParserBytecode.cpp:163` (`cmLAND`) and `164` (`cmLOR`) share this single "
+        "root cause, so file them together as one consolidated report. Suggested fix: remove the "
+        "`(int)` casts and evaluate `(x != 0) && (y != 0)` / `(x != 0) || (y != 0)`.\n\n" + _HARNESS
+    ),
+}
+for _ln in (163, 164):
+    NOTES[f"muparser:muParserBytecode.cpp:{_ln}"] = _BYTECODE_LOGIC_NOTE
 
 _MAT4_NOTE = {
     "title": "signed integer overflow in mat4_read_header() due to missing negative dimension checks",
