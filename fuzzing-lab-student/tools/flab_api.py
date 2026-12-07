@@ -3,13 +3,14 @@
 
     ./tools/flab_api.py login
     ./tools/flab_api.py score [target]
-    ./tools/flab_api.py bugs <target>
+    ./tools/flab_api.py bugs <target> [--limit N] [--max-seeds N]
 
 Credentials are read from FLAB_USER/FLAB_PASSWORD or auto-loaded from
 <lab_root>/.flab-creds, and are never written to disk or argv.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -79,7 +80,7 @@ def _send(request) -> tuple[int, dict]:
     if _cookies:
         request.add_header("Cookie", _cookie_header())
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             _absorb_cookies(response.headers)
             return response.status, _as_json(response.read())
     except urllib.error.HTTPError as exc:
@@ -138,24 +139,66 @@ def _get_authed(path: str, csrf: str) -> tuple[int, dict, str]:
     return status, body, csrf
 
 
-def cmd_bugs(target: str, csrf: str) -> int:
+def _fetch_report_page(q_target: str, cursor: str, limit: int,
+                       csrf: str) -> tuple[int, dict, int, str]:
+    """Fetch one report page, shrinking limit on 502/503/504 processing-budget errors."""
+    sizes = [limit]
+    cur = limit
+    while cur > 25:
+        cur = max(25, cur // 2)
+        if cur not in sizes:
+            sizes.append(cur)
+    for s in (25, 10, 5, 2, 1):
+        if s <= limit and s not in sizes:
+            sizes.append(s)
+
+    status, body, used = 503, {}, limit
+    for attempt in range(6):
+        used = sizes[min(attempt, len(sizes) - 1)]
+        path = f"/api/reports/{q_target}?limit={used}"
+        if cursor:
+            path += f"&cursor={urllib.parse.quote(cursor, safe='')}"
+        status, body, csrf = _get_authed(path, csrf)
+        if status not in (502, 503, 504):
+            return status, body, used, csrf
+        time.sleep(2)
+    return status, body, used, csrf
+
+
+def _fetch_seed_detail(q_target: str, fid: str, csrf: str) -> tuple[int, dict, str]:
+    status, body = 503, {}
+    for attempt in range(4):
+        status, body, csrf = _get_authed(f"/api/reports/{q_target}/seeds/{fid}", csrf)
+        if status not in (502, 503, 504) or attempt == 3:
+            break
+        time.sleep(2)
+    return status, body, csrf
+
+
+def cmd_bugs(target: str, csrf: str, limit: int = 25, max_seeds: int = 0) -> int:
     q_target = urllib.parse.quote(target, safe="")
     cursor = ""
+    cur_limit = max(1, limit)
     flagged_seeds: list[dict] = []
     seen_ids: set[str] = set()
     scanned = 0
     last_milestone = 0
     total_reported = None
+    partial_error = None
 
-    print(f"=== Fetching evaluator report for {target} ===", flush=True)
+    print(f"=== Fetching evaluator report for {target} (page limit={cur_limit}) ===",
+          flush=True)
     while True:
-        path = f"/api/reports/{q_target}?limit=100"
-        if cursor:
-            path += f"&cursor={urllib.parse.quote(cursor, safe='')}"
-        status, report, csrf = _get_authed(path, csrf)
+        status, report, used_limit, csrf = _fetch_report_page(
+            q_target, cursor, cur_limit, csrf
+        )
         if status != 200:
-            print(f"report fetch failed ({status}): {json.dumps(report)[:300]}", file=sys.stderr)
-            return 1
+            partial_error = f"status={status}: {json.dumps(report)[:200]}"
+            print(f"WARN: stopped at cursor {cursor!r} after partial scan ({partial_error}); "
+                  f"saving findings collected so far", file=sys.stderr, flush=True)
+            break
+        if used_limit < cur_limit:
+            cur_limit = min(used_limit, 10)
         if total_reported is None:
             total_reported = report.get("file_count")
         files = report.get("files") or []
@@ -167,21 +210,28 @@ def cmd_bugs(target: str, csrf: str) -> int:
             scanned += 1
             if (f.get("memory_error_count") or 0) > 0:
                 flagged_seeds.append(f)
+            if max_seeds > 0 and scanned >= max_seeds:
+                break
         if scanned - last_milestone >= 500:
             last_milestone = (scanned // 500) * 500
             total_str = f"/{total_reported}" if total_reported is not None else ""
             print(f"  ... {scanned}{total_str} seeds scanned, {len(flagged_seeds)} flagged",
                   flush=True)
+        if max_seeds > 0 and scanned >= max_seeds:
+            break
         if not report.get("has_more") or not report.get("next_cursor"):
             break
         cursor = str(report["next_cursor"])
+
+    if scanned == 0 and partial_error is not None:
+        return 1
 
     print(f"Scanned {scanned} seed(s); {len(flagged_seeds)} have memory_errors.", flush=True)
 
     dedup: dict[tuple[str, str, str], dict] = {}
     for idx, f in enumerate(flagged_seeds, 1):
         fid = urllib.parse.quote(str(f["id"]), safe="")
-        status, detail, csrf = _get_authed(f"/api/reports/{q_target}/seeds/{fid}", csrf)
+        status, detail, csrf = _fetch_seed_detail(q_target, fid, csrf)
         if status != 200:
             print(f"  WARN: seed {f.get('id')} fetch failed ({status})", file=sys.stderr)
             continue
@@ -269,9 +319,13 @@ def main(argv: list[str]) -> int:
     if cmd not in ("login", "score", "bugs"):
         print(__doc__)
         return 2
-    if cmd == "bugs" and len(argv) < 3:
-        print("usage: flab_api.py bugs <target>", file=sys.stderr)
-        return 2
+    bugs_args = None
+    if cmd == "bugs":
+        ap = argparse.ArgumentParser(prog="flab_api.py bugs")
+        ap.add_argument("target")
+        ap.add_argument("--limit", type=int, default=25)
+        ap.add_argument("--max-seeds", type=int, default=0)
+        bugs_args = ap.parse_args(argv[2:])
 
     csrf, info = login()
     if csrf is None:
@@ -287,7 +341,9 @@ def main(argv: list[str]) -> int:
     if cmd == "login":
         return 0
     if cmd == "bugs":
-        return cmd_bugs(argv[2], csrf)
+        assert bugs_args is not None
+        return cmd_bugs(bugs_args.target, csrf,
+                        limit=bugs_args.limit, max_seeds=bugs_args.max_seeds)
 
     status, score, csrf = _get_authed("/api/my-score", csrf)
     if status != 200:
