@@ -117,35 +117,13 @@ done
 # Phase 4: ASan+UBSan bug hunt over the new corpora
 # --------------------------------------------------------------------------
 build_ubsan() {
-  local slug="$1" src="source-repos/$slug"
+  local slug="$1"
   local entry
   entry="$(python3 -c "import json;print(json.load(open('targets/$slug/manifest.json'))['entry'].split('@')[0])")"
-  local out="build/$slug/ubsan"
-  mkdir -p "$out"
-  [[ -x "$out/$entry" ]] && return 0
+  local bin="build/$slug/ubsan/$entry"
+  [[ -x "$bin" ]] && "$bin" -help=1 >/dev/null 2>&1 && return 0
   log "building $slug with address+undefined sanitizers"
-  case "$slug" in
-    cjson)
-      clang -O1 -g -fsanitize=fuzzer,address,undefined \
-        -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -I "$src" \
-        "$src/fuzzing/cjson_read_fuzzer.c" "$src/cJSON.c" -o "$out/$entry" ;;
-    pugixml)
-      clang++ -O1 -g -std=c++11 -fsanitize=fuzzer,address,undefined \
-        -I "$src/src" "$src/tests/fuzz_parse.cpp" "$src/src/pugixml.cpp" \
-        -o "$out/$entry" ;;
-    tinyxml2)
-      clang++ -O1 -g -std=c++11 -fsanitize=fuzzer,address,undefined \
-        -I "build/$slug/include-shim" -I "$src/include" -I "$src" \
-        "targets/$slug/oss-fuzz/xmltest2.cpp" "$src/tinyxml2.cpp" \
-        -o "$out/$entry" ;;
-    muparser)
-      [[ -f "build/$slug/cmake/libmuparser.a" ]] || \
-        ./scripts/build-target.sh "$slug" libfuzzer --native >/dev/null 2>&1 || true
-      clang++ -O1 -g -std=c++11 -fsanitize=fuzzer,address,undefined \
-        -I "$src/include" "targets/$slug/oss-fuzz/$entry.cc" \
-        "build/$slug/cmake/libmuparser.a" -o "$out/$entry" ;;
-    *) return 0 ;;
-  esac
+  FLAB_DOCKER=0 tools/cloud_fuzz.sh build-ubsan "$slug"
 }
 
 log "=== Phase 4: ASan+UBSan bug hunt (10m per target) ==="
@@ -155,7 +133,7 @@ for slug in "${TARGETS[@]}"; do
   bin="build/$slug/ubsan/$entry"
   corpus="work/$slug/cloud/bugcorpus"
   arts="work/$slug/cloud/bugs"
-  rm -rf "$corpus" "$arts"
+  rm -rf "$corpus"
   mkdir -p "$corpus" "$arts"
   for d in work/"$slug"/cloud/min work/"$slug"/gen_seeds targets/"$slug"/seeds; do
     [[ -d "$d" ]] || continue
@@ -172,10 +150,11 @@ for slug in "${TARGETS[@]}"; do
     -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
     -artifact_prefix="$arts/" -print_final_stats=1 >> "$LOG" 2>&1 || true
   log "$slug: $(find "$arts" -maxdepth 1 -type f | wc -l) artifact(s)"
-  python3 tools/triage_bugs.py "$slug" "$arts" --binary "$bin" 2>&1 | tee -a "$LOG" || true
+  python3 tools/triage_bugs.py "$slug" "$arts" "$corpus" \
+    --binary "$bin" --jobs "$FLAB_WORKERS" --out "work/$slug/triage" 2>&1 | tee -a "$LOG" || true
 done
 
 log "=== OBSCURE CAMPAIGN COMPLETE ==="
 log "Verdicts: work/verify/VERIFICATION_REPORT.md"
-log "Triage:   work/<slug>/cloud/triaged/ (confirmable findings + reproducers)"
+log "Triage:   work/<slug>/triage/SUMMARY.md (findings, reproducers, draft reports)"
 log "Scores:   FLAB_USER=... FLAB_PASSWORD=... ./tools/flab_api.py score"

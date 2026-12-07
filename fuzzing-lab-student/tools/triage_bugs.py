@@ -1,191 +1,317 @@
 #!/usr/bin/env python3
-"""Triage fuzzing crash artifacts into *confirmable* vs *noise* findings.
+"""Replay inputs through an ASan+UBSan build and group the sanitizer reports
+into distinct, reportable findings (one per error type + source location).
 
-The evaluator awards +10 per *distinct* confirmed memory-safety bug, and a
-sanitizer report is only a candidate. This tool re-runs each crash artifact
-through the instrumented binary, extracts the sanitizer verdict, and splits the
-findings into the two buckets that actually matter:
+Why this changed
+----------------
+The previous version classified every UndefinedBehaviorSanitizer report as
+"noise". That was wrong for this lab: the evaluator runs an ASan **and** UBSan
+build, docs/workflow.md lists "a signed integer overflow" as a real defect, and
+the muparser bonuses the class leaders received come from UBSan integer
+overflows in muParserInt.cpp. Both kinds are now treated as reportable:
 
-  * confirmable  — AddressSanitizer / real memory errors (heap-buffer-overflow,
-                   use-after-free, stack-buffer-overflow, global-buffer-overflow,
-                   SEGV, double-free, allocation-size-too-big). These are what
-                   you email the tutor about.
-  * noise        — UndefinedBehaviorSanitizer findings (signed-integer-overflow,
-                   shift-exponent-is-too-large, float-cast-overflow,
-                   inf-is-outside-the-range, left-shift-of-negative, ...).
-                   These are almost never confirmed; they are not bugs.
+  * memory  - AddressSanitizer reports (heap-buffer-overflow, SEGV, ...)
+  * ub      - UndefinedBehaviorSanitizer reports (signed-integer-overflow,
+              float-cast-overflow, negation overflow, invalid shift, ...)
 
-It also deduplicates by (error type, top stack frame) so you can see how many
-*distinct* bugs a crash directory holds, which is what the bonus actually pays.
+Usage
+-----
+    # legacy form: one directory of crash artifacts
+    python3 tools/triage_bugs.py muparser work/muparser/cloud/bugs \\
+        --binary build/muparser/ubsan/c_api_fuzzer
 
-    python3 tools/triage_bugs.py libsndfile work/libsndfile/bugs \
-        --binary build/libsndfile/libfuzzer/sndfile_fuzzer
+    # many corpora, parallel replay, custom output dir
+    python3 tools/triage_bugs.py libsndfile work/libsndfile/submission \\
+        work/libsndfile/corpus-hunt --binary build/libsndfile/ubsan/sndfile_fuzzer \\
+        --jobs 2 --out work/libsndfile/triage
 
-For each distinct confirmable finding it writes
-``<outdir>/../triaged/<signature>.txt`` containing the minimized reproducer and
-the full report, ready to paste into your bug email.
+Output (in --out, default work/<slug>/triage/):
+    SUMMARY.md                  table of every distinct finding
+    findings.json               machine-readable version
+    <NN>-<kind>-<sig>/seed      smallest input reproducing the finding
+    <NN>-<kind>-<sig>/log.txt   full sanitizer output for that input
+    <NN>-<kind>-<sig>/report.md draft email following tools/bug_report_TEMPLATE.md
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
 import hashlib
+import json
+import os
 import re
 import subprocess
 import sys
-from collections import OrderedDict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 
-# ASan / real memory errors -> confirmable.
-ASAN_TYPES = re.compile(
-    r"(?:ERROR: AddressSanitizer|AddressSanitizer:|"
-    r"heap-buffer-overflow|stack-buffer-overflow|global-buffer-overflow|"
-    r"heap-use-after-free|stack-use-after-scope|use-after-free|"
-    r"double-free|SEGV|allocation-size-too-big|"
-    r"attempting free on address|negative-size-param|"
-    r"out of bounds|container-overflow|dynamic-stack-buffer-overflow|"
-    r"memcpy-param-overlap|initialization-order-fiasco)",
-    re.IGNORECASE,
-)
-
-# UBSan findings that are almost never real bugs -> noise.
-UBSAN_TYPES = re.compile(
-    r"(?:runtime error:|UndefinedBehaviorSanitizer:)"
-    r"(?:signed integer overflow|shift exponent|left shift of negative|"
-    r"left shift of [0-9]|float-cast-overflow|negation of|"
-    r"division by zero|inf is outside|outside the range|"
-    r"load of misaligned|null pointer|integer overflow)",
-    re.IGNORECASE,
-)
+ASAN_RE = re.compile(r"ERROR: AddressSanitizer: ([A-Za-z0-9_-]+)")
+UBSAN_RE = re.compile(
+    r"([A-Za-z0-9_./+-]+\.(?:c|cc|cpp|cxx|h|hpp)):(\d+):(\d+): runtime error: ([^\n]+)")
+FRAME_RE = re.compile(r"^\s*#(\d+) 0x[0-9a-f]+ in (\S+) (\S+?):(\d+)(?::(\d+))?", re.M)
+IGNORED_FRAME = re.compile(
+    r"(compiler-rt|sanitizer_common|asan_|ubsan_|libFuzzer|FuzzerLoop|"
+    r"/usr/include|/usr/lib|libc\.so|libstdc\+\+|interceptors)")
 
 
-def error_verdict(text: str) -> tuple[str, str]:
-    """Return (bucket, error_type) for one sanitizer run's output."""
-    for pat in (
-        r"ERROR: AddressSanitizer: ([A-Za-z0-9 _-]+)",
-        r"AddressSanitizer: ([A-Za-z0-9 _-]+)",
-        r"runtime error: ([^\n:]+)",
-    ):
-        m = re.search(pat, text)
-        if m:
-            etype = m.group(1).strip()
-            if "outside the range of representable values" in etype:
-                etype = "float-cast-overflow"
-            elif ":" in etype:
-                etype = etype.split(":", 1)[0].strip()
-            if ASAN_TYPES.search(etype) or ASAN_TYPES.search(text[:2000]):
-                return ("confirmable", etype)
-            if UBSAN_TYPES.search(etype) or "runtime error:" in text:
-                return ("noise", etype)
-            return ("unknown", etype)
-    if "AddressSanitizer" in text:
-        return ("confirmable", "address-sanitizer")
-    if "runtime error:" in text:
-        return ("noise", "undefined-behaviour")
-    return ("unknown", "unknown")
+def ub_type(msg: str) -> str:
+    """Normalise a UBSan message to a short error type."""
+    m = msg.lower()
+    if "signed integer overflow" in m:
+        return "signed-integer-overflow"
+    if "outside the range of representable values" in m:
+        return "float-cast-overflow"
+    if m.startswith("negation of"):
+        return "negation-overflow"
+    if "shift exponent" in m or "left shift" in m:
+        return "invalid-shift"
+    if "division by zero" in m:
+        return "division-by-zero"
+    if "misaligned" in m:
+        return "misaligned-access"
+    if "null pointer" in m:
+        return "null-pointer-use"
+    if "index" in m and "out of bounds" in m:
+        return "array-index-out-of-bounds"
+    if "unsigned integer overflow" in m:
+        return "unsigned-integer-overflow"
+    if "not a valid value for type" in m or "load of value" in m:
+        return "invalid-enum-or-bool-load"
+    return re.sub(r"[^a-z]+", "-", m.split(":")[0])[:40].strip("-") or "undefined-behaviour"
 
 
-def top_frame(text: str) -> str:
-    """First source frame of the stack, for dedup + the report."""
-    m = re.search(r"#0 [^\n]*\n", text)
-    if m:
-        line = m.group(0).strip()
-        # strip build paths that differ across machines
-        return re.sub(r"\(/?(src|source-repos|/work|/src)/[^)]*", "(", line)
-    return "?"
+def short_path(p: str) -> str:
+    """Strip machine-specific prefixes so signatures match across hosts."""
+    for marker in ("source-repos/", "/src/", "targets/"):
+        if marker in p:
+            p = p.split(marker, 1)[1]
+            break
+    return p
 
 
-def sig(bucket: str, etype: str, frame: str) -> str:
-    h = hashlib.sha1(f"{bucket}|{etype}|{frame}".encode()).hexdigest()[:16]
-    return h
+def first_project_frame(text: str) -> tuple[str, str]:
+    for m in FRAME_RE.finditer(text):
+        func, path, line = m.group(2), m.group(3), m.group(4)
+        if IGNORED_FRAME.search(path) or IGNORED_FRAME.search(func):
+            continue
+        return func, f"{short_path(path)}:{line}"
+    return "?", "?"
+
+
+def parse_findings(text: str) -> list[dict]:
+    """All distinct findings in one run's output (UBSan may report several)."""
+    out = []
+    for m in UBSAN_RE.finditer(text):
+        path, line, _col, msg = m.groups()
+        out.append({"kind": "ub", "type": ub_type(msg),
+                    "location": f"{short_path(path)}:{line}",
+                    "message": msg.strip()})
+    am = ASAN_RE.search(text)
+    if am:
+        func, loc = first_project_frame(text[am.start():])
+        out.append({"kind": "memory", "type": am.group(1), "location": loc,
+                    "function": func,
+                    "message": text[am.start():am.start() + 200].splitlines()[0]})
+    return out
+
+
+def signature(f: dict) -> str:
+    return hashlib.sha1(f"{f['kind']}|{f['type']}|{f['location']}".encode()).hexdigest()[:10]
+
+
+def run_one(binary: str, seed: str, timeout: int) -> tuple[str, str]:
+    env = dict(os.environ)
+    env["ASAN_OPTIONS"] = ("detect_leaks=0:abort_on_error=0:symbolize=1:"
+                           "allocator_may_return_null=1:handle_abort=1")
+    env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=0:symbolize=1"
+    sym = Path(binary).parent / "llvm-symbolizer"
+    if sym.is_file():
+        env.setdefault("ASAN_SYMBOLIZER_PATH", str(sym))
+    try:
+        r = subprocess.run([binary, seed], capture_output=True, text=True,
+                           errors="replace", timeout=timeout, env=env)
+        return seed, (r.stdout + "\n" + r.stderr)
+    except subprocess.TimeoutExpired as e:
+        txt = (e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes)
+               else (e.stderr or ""))
+        return seed, txt + "\n[triage] timed out\n"
+
+
+def collect_inputs(paths: list[str]) -> list[Path]:
+    """Every regular file under the given paths, deduplicated by content."""
+    seen, files = set(), []
+    for p in map(Path, paths):
+        cands = [p] if p.is_file() else sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else []
+        for f in cands:
+            try:
+                h = hashlib.sha1(f.read_bytes()).digest()
+            except OSError:
+                continue
+            if h not in seen:
+                seen.add(h)
+                files.append(f)
+    return files
+
+
+def source_excerpt(slug: str, location: str, ctx: int = 4) -> str:
+    path, _, line = location.rpartition(":")
+    if not line.isdigit():
+        return ""
+    for root in (HERE / "source-repos" / slug, HERE / "source-repos", HERE / "targets" / slug):
+        cand = list(root.rglob(Path(path).name)) if root.is_dir() else []
+        cand = [c for c in cand if str(c).endswith(path)] or cand
+        if cand:
+            lines = cand[0].read_text(errors="replace").splitlines()
+            n = int(line)
+            lo, hi = max(1, n - ctx), min(len(lines), n + ctx)
+            return "\n".join(f"{'>' if i == n else ' '}{i:5d}  {lines[i-1]}" for i in range(lo, hi + 1))
+    return ""
+
+
+def note_for(slug: str, location: str) -> dict:
+    try:
+        sys.path.insert(0, str(HERE / "tools"))
+        import bug_notes  # type: ignore
+        return bug_notes.lookup(slug, location)
+    except Exception:
+        return {}
+
+
+def draft_report(slug: str, manifest: dict, f: dict, seed_rel: str, binary: str,
+                 log: str) -> str:
+    sanitizer = "AddressSanitizer" if f["kind"] == "memory" else "UndefinedBehaviorSanitizer"
+    note = note_for(slug, f["location"])
+    root = note.get("root_cause") or (
+        "TODO - explain the defect: which value is attacker-controlled, why it is "
+        "not validated, and what the consequence is. Use the source excerpt below.")
+    title = note.get("title") or f"{f['type']} at {f['location']}"
+    stack = "\n".join(l for l in log.splitlines()
+                      if "runtime error" in l or "ERROR: AddressSanitizer" in l
+                      or re.match(r"\s*#\d+ ", l))[:4000]
+    return f"""**Subject:** `[COMP3355 fuzzing] {slug} - {title}`
+
+**1. Target and commit**
+
+- Target: `{slug}`
+- Pinned commit: `{manifest.get('source_commit') or manifest.get('snapshot_sha256', '?')}`
+- Harness entry point: `{manifest.get('entry')}`
+
+**2. Manifestation**
+
+- Sanitizer: `{sanitizer}`
+- Error type: `{f['type']}`
+- Location: `{f['location']}`
+- Message: `{f['message']}`
+- Seen in {f['count']} distinct input(s) during triage.
+
+**3. Root cause**
+
+{root}
+
+```text
+{f.get('excerpt') or '(source excerpt unavailable)'}
+```
+
+**4. Reproducer**
+
+- Seed file: `{seed_rel}` (attached, {f['seed_size']} bytes)
+- Command:
+  ```bash
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \\
+    {binary} {seed_rel}
+  ```
+
+**5. Sanitizer output (first frames)**
+
+```text
+{stack}
+```
+"""
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("slug")
-    ap.add_argument("crash_dir")
-    ap.add_argument("--binary", default=None,
-                    help="instrumented binary (default build/<slug>/libfuzzer/<entry>)")
+    ap.add_argument("inputs", nargs="+", help="files or directories to replay")
+    ap.add_argument("--binary", help="ASan+UBSan binary (default build/<slug>/ubsan/<entry>)")
+    ap.add_argument("--out", help="output dir (default work/<slug>/triage)")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--timeout", type=int, default=30, help="seconds per input")
     args = ap.parse_args()
 
-    crash = Path(args.crash_dir)
-    if not crash.is_dir():
-        print(f"no such crash dir: {crash}", file=sys.stderr)
+    manifest = json.loads((HERE / "targets" / args.slug / "manifest.json").read_text())
+    entry = manifest["entry"].split("@")[0]
+    binary = Path(args.binary) if args.binary else HERE / "build" / args.slug / "ubsan" / entry
+    if not binary.is_file():
+        print(f"binary not found: {binary}", file=sys.stderr)
         return 2
+    out = Path(args.out) if args.out else HERE / "work" / args.slug / "triage"
+    out.mkdir(parents=True, exist_ok=True)
 
-    bin_path = Path(args.binary) if args.binary else None
-    if bin_path is None:
-        # default: the libFuzzer binary for the slug's manifest entry
-        import json
-        manifest = json.loads((HERE / "targets" / args.slug / "manifest.json").read_text())
-        entry = manifest["entry"].split("@")[0]
-        bin_path = HERE / "build" / args.slug / "libfuzzer" / entry
-    if not bin_path.is_file():
-        print(f"binary not found: {bin_path}", file=sys.stderr)
-        return 2
+    inputs = collect_inputs(args.inputs)
+    print(f"=== {args.slug}: replaying {len(inputs)} unique input(s) with {args.jobs} job(s)")
+    findings: dict[str, dict] = {}
+    done = 0
+    with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        futs = [ex.submit(run_one, str(binary), str(f), args.timeout) for f in inputs]
+        for fut in cf.as_completed(futs):
+            seed, text = fut.result()
+            done += 1
+            if done % 500 == 0:
+                print(f"  ... {done}/{len(inputs)} replayed, {len(findings)} distinct so far",
+                      flush=True)
+            size = Path(seed).stat().st_size
+            seen_in_seed: set[str] = set()
+            for f in parse_findings(text):
+                key = signature(f)
+                if key in seen_in_seed:
+                    continue
+                seen_in_seed.add(key)
+                cur = findings.get(key)
+                if cur is None:
+                    findings[key] = {**f, "sig": key, "count": 1, "seed": seed,
+                                     "seed_size": size, "log": text}
+                else:
+                    cur["count"] += 1
+                    if size < cur["seed_size"]:  # keep the smallest reproducer
+                        cur.update(seed=seed, seed_size=size, log=text)
 
-    arts = sorted(f for f in crash.iterdir() if f.is_file())
-    if not arts:
-        print(f"no crash artifacts in {crash}")
-        return 0
+    ordered = sorted(findings.values(), key=lambda f: (f["kind"] != "memory", f["location"]))
+    rows = []
+    for i, f in enumerate(ordered):
+        d = out / f"{i:02d}-{f['kind']}-{f['sig']}"
+        d.mkdir(exist_ok=True)
+        (d / "seed").write_bytes(Path(f["seed"]).read_bytes())
+        (d / "log.txt").write_text(f["log"])
+        f["excerpt"] = source_excerpt(args.slug, f["location"])
+        seed_rel = os.path.relpath(d / "seed", HERE)
+        bin_rel = os.path.relpath(binary, HERE)
+        (d / "report.md").write_text(
+            draft_report(args.slug, manifest, f, seed_rel, bin_rel, f["log"]))
+        has_note = bool(note_for(args.slug, f["location"]))
+        rows.append({k: f[k] for k in ("kind", "type", "location", "message", "count",
+                                        "seed_size", "sig")} | {
+            "dir": os.path.relpath(d, HERE), "original_seed": f["seed"],
+            "root_cause_written": has_note})
 
-    env = {
-        "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1:symbolize=1:print_summary=0",
-        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=0",
-    }
+    (out / "findings.json").write_text(json.dumps(rows, indent=2))
+    md = [f"# {args.slug}: {len(rows)} distinct sanitizer finding(s)\n",
+          f"Replayed {len(inputs)} unique inputs through `{os.path.relpath(binary, HERE)}`.\n",
+          "| # | kind | type | location | inputs | seed bytes | root cause | dir |",
+          "|---|---|---|---|---|---|---|---|"]
+    for i, r in enumerate(rows):
+        md.append(f"| {i} | {r['kind']} | {r['type']} | `{r['location']}` | {r['count']} | "
+                  f"{r['seed_size']} | {'written' if r['root_cause_written'] else 'TODO'} | "
+                  f"`{r['dir']}` |")
+    (out / "SUMMARY.md").write_text("\n".join(md) + "\n")
 
-    findings: "OrderedDict[str, dict]" = OrderedDict()
-    for art in arts:
-        r = subprocess.run([str(bin_path), str(art), "-runs=1"],
-                           capture_output=True, text=True, timeout=120,
-                           env={**__import__("os").environ, **env})
-        text = r.stdout + "\n" + r.stderr
-        bucket, etype = error_verdict(text)
-        frame = top_frame(text)
-        key = sig(bucket, etype, frame)
-        findings.setdefault(key, {
-            "bucket": bucket, "type": etype, "frame": frame,
-            "seed": None, "count": 0, "report": "",
-        })
-        findings[key]["count"] += 1
-        if findings[key]["seed"] is None:
-            findings[key]["seed"] = art
-            findings[key]["report"] = text
-
-    conf = [f for f in findings.values() if f["bucket"] == "confirmable"]
-    noise = [f for f in findings.values() if f["bucket"] == "noise"]
-    unk = [f for f in findings.values() if f["bucket"] == "unknown"]
-
-    print(f"=== {args.slug}: {len(arts)} artifact(s) -> "
-          f"{len(findings)} distinct finding(s)")
-    print(f"  confirmable (email these):  {len(conf)}")
-    print(f"  noise (UBSan, ignore):      {len(noise)}")
-    print(f"  unknown:                    {len(unk)}")
-    print()
-    for label, group in (("CONFIRMABLE", conf), ("NOISE", noise), ("UNKNOWN", unk)):
-        if not group:
-            continue
-        print(f"--- {label} ---")
-        for f in group:
-            print(f"  [{f['type']}] x{f['count']}  {f['frame']}")
-
-    # Write a triage report + one seed per confirmable finding.
-    if conf:
-        out = crash.parent / "triaged"
-        out.mkdir(exist_ok=True)
-        for i, f in enumerate(conf):
-            name = f"{args.slug}-{i:02d}-{sig(f['bucket'], f['type'], f['frame'])}"
-            (out / f"{name}.txt").write_text(
-                f"# {args.slug}: {f['type']} (x{f['count']} artifacts)\n\n"
-                f"top frame: {f['frame']}\n\n"
-                f"reproducer: {f['seed'].name}\n\n"
-                f"{f['report']}\n"
-            )
-            (out / f"{name}.seed").write_bytes(f["seed"].read_bytes())
-        print(f"\nWrote {len(conf)} confirmable finding(s) + reproducers to {out}/")
+    print(f"\n{len(rows)} distinct finding(s):")
+    for i, r in enumerate(rows):
+        print(f"  [{i:02d}] {r['kind']:6} {r['type']:28} {r['location']:40} x{r['count']}")
+    print(f"\nDraft reports: {out}/*/report.md   summary: {out}/SUMMARY.md")
     return 0
 
 

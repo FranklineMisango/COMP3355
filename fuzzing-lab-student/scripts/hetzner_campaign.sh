@@ -7,6 +7,8 @@
 #   ./scripts/hetzner_campaign.sh                        # fuzz all, no submit
 #   ./scripts/hetzner_campaign.sh --submit               # fuzz all + submit
 #   ./scripts/hetzner_campaign.sh --submit --bugs        # fuzz + bug-hunt + submit
+#   ./scripts/hetzner_campaign.sh --triage-only          # triage libsndfile+muparser corpora
+#   ./scripts/hetzner_campaign.sh --bugs-only            # bug-hunt + triage libsndfile+muparser
 #   ./scripts/hetzner_campaign.sh --target libsndfile     # single target
 #   ./scripts/hetzner_campaign.sh --target libsndfile --bugs --submit
 #   ./scripts/hetzner_campaign.sh --duration 2h          # override every duration
@@ -62,11 +64,8 @@ if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
     . "$LAB_ROOT/.flab-creds"
   fi
 fi
-if [[ -z "${FLAB_USER:-}" || -z "${FLAB_PASSWORD:-}" ]]; then
-  echo "Set FLAB_USER/FLAB_PASSWORD (env or $LAB_ROOT/.flab-creds) before running." >&2
-  exit 2
-fi
-export FLAB_USER FLAB_PASSWORD
+export FLAB_USER="${FLAB_USER:-}"
+export FLAB_PASSWORD="${FLAB_PASSWORD:-}"
 export FLAB_DOCKER=0  # Native mode on Hetzner / workstation
 
 # Resource limits (tune via environment)
@@ -80,22 +79,31 @@ export FLAB_MALLOC_MB="${FLAB_MALLOC_MB:-2048}"
 # -------------------------------------------------------------------------- #
 do_submit=0
 do_bugs=0
+triage_only=0
+bugs_only=0
 single_target=""
 override_duration=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --submit) do_submit=1; shift ;;
-    --bugs)   do_bugs=1; shift ;;
-    --target) single_target="$2"; shift 2 ;;
-    --duration) override_duration="$2"; shift 2 ;;
+    --submit)      do_submit=1; shift ;;
+    --bugs)        do_bugs=1; shift ;;
+    --triage-only) triage_only=1; shift ;;
+    --bugs-only)   bugs_only=1; shift ;;
+    --target)      single_target="$2"; shift 2 ;;
+    --duration)    override_duration="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ "$do_submit" == "1" && ( -z "$FLAB_USER" || -z "$FLAB_PASSWORD" ) ]]; then
+  echo "Set FLAB_USER/FLAB_PASSWORD (env or $LAB_ROOT/.flab-creds) before submitting." >&2
+  exit 2
+fi
 
 log() { echo "[$(date -u +"%H:%M:%S UTC")] $*"; }
 
@@ -159,44 +167,121 @@ build_target() {
   fi
 }
 
+supports_ubsan() {
+  case "$1" in
+    libsndfile|muparser|cjson|pugixml|tinyxml2) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+parse_secs() {
+  local spec="$1"
+  case "$spec" in
+    *s) echo $(( ${spec%s} )) ;;
+    *m) echo $(( ${spec%m} * 60 )) ;;
+    *h) echo $(( ${spec%h} * 3600 )) ;;
+    *)  echo "$spec" ;;
+  esac
+}
+
+ensure_ubsan_bin() {
+  local slug="$1" entry bin
+  entry="$(manifest_entry "$slug")"
+  bin="build/$slug/ubsan/$entry"
+  ensure_source "$slug"
+  if [[ ! -x "$bin" ]] || ! "$bin" -help=1 >/dev/null 2>&1; then
+    log "  Building ASan+UBSan binary for $slug ..."
+    tools/cloud_fuzz.sh build-ubsan "$slug" 2>&1 | tail -8 || return 1
+  fi
+}
+
+run_triage() {
+  local slug="$1" entry ubsan_bin lf_bin triage_bin=""
+  entry="$(manifest_entry "$slug")"
+  ubsan_bin="build/$slug/ubsan/$entry"
+  lf_bin="build/$slug/libfuzzer/$entry"
+
+  if supports_ubsan "$slug"; then
+    ensure_ubsan_bin "$slug" || log "  WARN: ASan+UBSan build failed for $slug"
+  fi
+
+  if [[ -x "$ubsan_bin" ]] && "$ubsan_bin" -help=1 >/dev/null 2>&1; then
+    triage_bin="$ubsan_bin"
+  elif [[ -x "$lf_bin" ]] && "$lf_bin" -help=1 >/dev/null 2>&1; then
+    triage_bin="$lf_bin"
+  else
+    if build_target "$slug" && [[ -x "$lf_bin" ]] && "$lf_bin" -help=1 >/dev/null 2>&1; then
+      triage_bin="$lf_bin"
+    fi
+  fi
+
+  if [[ -z "$triage_bin" ]]; then
+    log "  SKIP triage: no runnable binary for $slug"
+    return 0
+  fi
+
+  local dirs=() d
+  for d in \
+    "work/$slug/cloud/bugs" \
+    "work/$slug/submission" \
+    "work/$slug/cloud/min" \
+    "work/$slug/cloud/bugs-corpus" \
+    "work/$slug/corpus-hunt" \
+    "work/$slug/corpus-alt" \
+    "work/$slug/cloud/libfuzzer" \
+    "targets/$slug/seeds"; do
+    if [[ -d "$d" ]] && [[ -n "$(find "$d" -type f -print -quit 2>/dev/null)" ]]; then
+      dirs+=("$d")
+    fi
+  done
+
+  if (( ${#dirs[@]} == 0 )); then
+    log "  SKIP triage: no corpora found for $slug"
+    return 0
+  fi
+
+  log "  Triaging $slug across ${#dirs[@]} dir(s) using $triage_bin ..."
+  python3 tools/triage_bugs.py "$slug" "${dirs[@]}" \
+    --binary "$triage_bin" --jobs "$FLAB_WORKERS" --out "work/$slug/triage" \
+    2>&1 | tail -20 || true
+}
+
 run_bughunt() {
   local slug="$1" dur="$2" entry bin
   entry="$(manifest_entry "$slug")"
-  bin="build/$slug/libfuzzer/$entry"
   local arts="work/$slug/cloud/bugs"
   mkdir -p "$arts"
 
   log "  Bug-hunting $slug for $dur ..."
-  if [[ "$slug" == "libsndfile" ]]; then
-    # cloud_fuzz.sh has a dedicated ASan+UBSan build for libsndfile.
-    tools/cloud_fuzz.sh run "$slug" bugs "$dur" 2>&1 | tail -6 || true
+  if supports_ubsan "$slug"; then
+    ensure_source "$slug"
+    tools/cloud_fuzz.sh run "$slug" bugs "$dur" 2>&1 | tail -8 || \
+      log "  WARN: bug-hunt run exited non-zero for $slug"
   else
-    # For other targets the libfuzzer binary already has ASan. Run it with
-    # -ignore_crashes=1 so it saves crash artifacts and keeps going.
-    if [[ ! -x "$bin" ]]; then
+    bin="build/$slug/libfuzzer/$entry"
+    if [[ ! -x "$bin" ]] && ! build_target "$slug"; then
       log "  SKIP bug-hunt: no binary for $slug"
       return 0
     fi
     local corpus="work/$slug/cloud/bugs-corpus"
     mkdir -p "$corpus"
-    for d in "work/$slug/cloud/min" "work/$slug/submission" "targets/$slug/seeds"; do
+    for d in "work/$slug/submission" "work/$slug/cloud/min" "work/$slug/cloud/libfuzzer" "targets/$slug/seeds"; do
       [[ -d "$d" ]] && find "$d" -maxdepth 1 -type f -exec cp -n {} "$corpus/" \; 2>/dev/null || true
     done
-    local halt_ubsan="${FLAB_UBSAN_HALT:-0}"
+    local halt_ubsan="${FLAB_UBSAN_HALT:-0}" secs
+    secs="$(parse_secs "$dur")"
     ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1:allocator_may_return_null=1" \
     UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=$halt_ubsan" \
-      ./"$bin" "$corpus" -max_total_time="$(( ${dur%m} * 60 ))" \
+      ./"$bin" "$corpus" -fork="$FLAB_WORKERS" -max_total_time="$secs" \
         -ignore_crashes=1 -ignore_ooms=1 -ignore_timeouts=1 \
         -rss_limit_mb="$FLAB_RSS_MB" -malloc_limit_mb="$FLAB_MALLOC_MB" \
-        -artifact_prefix="$arts/" -print_final_stats=1 2>&1 | tail -6 || log "  WARN: bug-hunt run exited non-zero for $slug"
+        -artifact_prefix="$arts/" -print_final_stats=1 2>&1 | tail -6 || \
+        log "  WARN: bug-hunt run exited non-zero for $slug"
   fi
 
   local n; n=$(find "$arts" -type f 2>/dev/null | wc -l)
   log "  Bug-hunt artifacts: $n"
-  if [[ "$n" -gt 0 ]]; then
-    log "  Triaging $slug crash artifacts ..."
-    python3 tools/triage_bugs.py "$slug" "$arts" --binary "$bin" 2>&1 | tail -15 || true
-  fi
+  run_triage "$slug"
 }
 
 # -------------------------------------------------------------------------- #
@@ -205,7 +290,13 @@ run_bughunt() {
 log "=== Hetzner Native Fuzzing Campaign ==="
 log "Architecture: $(uname -m)  CPUs: $(nproc)  Workers: $FLAB_WORKERS"
 log "Clang: $(clang --version 2>&1 | head -1)"
-log "Submit: $([[ $do_submit == 1 ]] && echo yes || echo no)  Bug-hunt: $([[ $do_bugs == 1 ]] && echo yes || echo no)"
+if [[ "$triage_only" == "1" ]]; then
+  log "Mode: triage-only"
+elif [[ "$bugs_only" == "1" ]]; then
+  log "Mode: bugs-only"
+else
+  log "Submit: $([[ $do_submit == 1 ]] && echo yes || echo no)  Bug-hunt: $([[ $do_bugs == 1 ]] && echo yes || echo no)"
+fi
 if [[ -n "$single_target" ]]; then log "Single target: $single_target"; fi
 log ""
 
@@ -213,8 +304,15 @@ log ""
 targets=()
 for spec in "${ALL_TARGETS[@]}"; do
   IFS='|' read -r slug dur bug_dur <<< "$spec"
-  if [[ -n "$single_target" && "$slug" != "$single_target" ]]; then continue; fi
-  if [[ -n "$override_duration" ]]; then dur="$override_duration"; fi
+  if [[ -n "$single_target" ]]; then
+    [[ "$slug" == "$single_target" ]] || continue
+  elif [[ "$triage_only" == "1" || "$bugs_only" == "1" ]]; then
+    [[ "$slug" == "libsndfile" || "$slug" == "muparser" ]] || continue
+  fi
+  if [[ -n "$override_duration" ]]; then
+    dur="$override_duration"
+    bug_dur="$override_duration"
+  fi
   targets+=("$slug|$dur|$bug_dur")
 done
 
@@ -228,6 +326,26 @@ idx=0
 for spec in "${targets[@]}"; do
   IFS='|' read -r slug dur bug_dur <<< "$spec"
   idx=$((idx + 1))
+
+  if [[ "$triage_only" == "1" ]]; then
+    log "================================================================"
+    log "=== [$idx/$total] $slug  (triage-only) ==="
+    log "================================================================"
+    run_triage "$slug"
+    log "=== $slug DONE ==="
+    continue
+  fi
+
+  if [[ "$bugs_only" == "1" ]]; then
+    local_bug_dur="${bug_dur:-30m}"
+    log "================================================================"
+    log "=== [$idx/$total] $slug  (bugs-only $local_bug_dur) ==="
+    log "================================================================"
+    run_bughunt "$slug" "$local_bug_dur"
+    log "=== $slug DONE ==="
+    continue
+  fi
+
   log "================================================================"
   log "=== [$idx/$total] $slug  (fuzz $dur${bug_dur:+, bugs $bug_dur}) ==="
   log "================================================================"
@@ -260,7 +378,7 @@ for spec in "${targets[@]}"; do
   local_pack_count=$(find "work/$slug/submission" -type f 2>/dev/null | wc -l)
   log "  Packed $local_pack_count seed(s) for $slug"
 
-  # 5. Bug-hunt (optional)
+  # 5. Bug-hunt + triage (optional)
   if [[ "$do_bugs" == "1" && -n "$bug_dur" ]]; then
     run_bughunt "$slug" "$bug_dur"
   fi
@@ -300,9 +418,9 @@ log ""
 log "=== HETZNER CAMPAIGN COMPLETE ==="
 log "Targets processed: $total"
 log "Check https://comp3355-fuzzing.lantern.cool/ for evaluation results."
-if [[ "$do_bugs" == "1" ]]; then
+if [[ "$do_bugs" == "1" || "$triage_only" == "1" || "$bugs_only" == "1" ]]; then
   log ""
-  log "Bug-hunt artifacts are in work/<slug>/cloud/bugs/ and triaged reports"
-  log "in work/<slug>/triaged/. Email each confirmable finding to the tutor"
-  log "(use tools/bug_report_TEMPLATE.md) to claim the +10 bug bonus."
+  log "Triage summaries are in work/<slug>/triage/SUMMARY.md and draft reports"
+  log "in work/<slug>/triage/*/report.md. Email each verified finding to the"
+  log "tutor (see tools/bug_report_TEMPLATE.md) to claim the +10 bug bonus."
 fi

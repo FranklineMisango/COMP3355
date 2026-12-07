@@ -2,9 +2,10 @@
 # Run a long, multi-core fuzzing campaign on a rented/cloud box, then turn the
 # result into one submission.
 #
-#   tools/cloud_fuzz.sh run   <slug> <libfuzzer|afl|bugs> <duration> [seed-dir ...]
-#   tools/cloud_fuzz.sh merge <slug> [dir ...]
-#   tools/cloud_fuzz.sh pack  <slug>
+#   tools/cloud_fuzz.sh run         <slug> <libfuzzer|afl|bugs> <duration> [seed-dir ...]
+#   tools/cloud_fuzz.sh build-ubsan <slug>
+#   tools/cloud_fuzz.sh merge       <slug> [dir ...]
+#   tools/cloud_fuzz.sh pack        <slug>
 #
 #   tools/cloud_fuzz.sh run   libsndfile libfuzzer 8h work/libsndfile/fmt5
 #   tools/cloud_fuzz.sh run   libsndfile afl       8h work/libsndfile/fmt5
@@ -290,38 +291,42 @@ run_afl() {
 # and hunts artifacts instead of edges.
 # --------------------------------------------------------------------------
 build_ubsan() {
-  local slug="$1" entry src jobs
-  [[ "$slug" == "libsndfile" ]] || die "sanitizer recipe covers libsndfile only"
+  local slug="$1" entry src jobs out
   entry="$(manifest_field "$slug" entry)"; entry="${entry%%@*}"
   src="source-repos/$slug"
   jobs="${FLAB_BUILD_JOBS:-$(nproc)}"
+  out="$here/build/$slug/ubsan"
   [[ -d "$src" ]] || die "run ./scripts/fetch-sources.sh $slug first"
 
   echo "== building $slug with address+undefined sanitisers (jobs=$jobs)"
   local cflags='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined'
-  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
-    # Native mode: match scripts/build-target.sh and upstream ossfuzz/ossfuzz.sh
-    # so configure auto-detects whatever codec libraries are actually installed.
-    # NOTE: Do NOT link external codec libs (-lFLAC -lmp3lame -lmpg123 -lvorbisenc
-    # -lvorbis -logg -lopus) here. The configure script auto-detects what's
-    # available; hard-coding them breaks ASan+UBSan because the system libraries
-    # aren't built with sanitizers and will mask/crash on sanitizer init.
-    (
-      cd "$here/$src"
-      export CC="${CC:-clang}" CXX="${CXX:-clang++}"
-      export CFLAGS="$cflags" CXXFLAGS="$cflags"
-      export LDFLAGS="-fsanitize=address,undefined"
-      export LIB_FUZZING_ENGINE="-fsanitize=fuzzer"
-      [[ -x ./configure ]] || autoreconf -vif >/dev/null 2>&1
-      [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
-      ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
-      make -j"$jobs" src/libsndfile.la >/dev/null
-      make -j"$jobs" "ossfuzz/$entry" >/dev/null
-    )
-    mkdir -p "$here/build/$slug/ubsan"
-    cp "$here/$src/ossfuzz/$entry" "$here/build/$slug/ubsan/$entry"
-  else
-    in_env "set -e
+  local fflags='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined'
+  mkdir -p "$out"
+
+  case "$slug" in
+    libsndfile)
+      if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+        # Native mode: match scripts/build-target.sh and upstream ossfuzz/ossfuzz.sh
+        # so configure auto-detects whatever codec libraries are actually installed.
+        # NOTE: Do NOT link external codec libs (-lFLAC -lmp3lame -lmpg123 -lvorbisenc
+        # -lvorbis -logg -lopus) here. The configure script auto-detects what's
+        # available; hard-coding them breaks ASan+UBSan because the system libraries
+        # aren't built with sanitizers and will mask/crash on sanitizer init.
+        (
+          cd "$here/$src"
+          export CC="${CC:-clang}" CXX="${CXX:-clang++}"
+          export CFLAGS="$cflags" CXXFLAGS="$cflags"
+          export LDFLAGS="-fsanitize=address,undefined"
+          export LIB_FUZZING_ENGINE="-fsanitize=fuzzer"
+          [[ -x ./configure ]] || autoreconf -vif >/dev/null 2>&1
+          [[ -f Makefile ]] && make clean >/dev/null 2>&1 || true
+          ./configure --disable-shared --enable-static --enable-ossfuzzers >/dev/null
+          make -j"$jobs" src/libsndfile.la >/dev/null
+          make -j"$jobs" "ossfuzz/$entry" >/dev/null
+        )
+        cp "$here/$src/ossfuzz/$entry" "$out/$entry"
+      else
+        in_env "set -e
 cd /work/$src
 export CC=clang CXX=clang++
 export CFLAGS='$cflags'
@@ -336,7 +341,103 @@ make -j$jobs ossfuzz/$entry >/dev/null
 mkdir -p /work/build/$slug/ubsan
 cp ossfuzz/$entry /work/build/$slug/ubsan/$entry
 " || die "sanitizer build failed"
-  fi
+      fi
+      ;;
+    muparser)
+      local bdir="build/$slug/cmake-ubsan"
+      local harness="targets/$slug/oss-fuzz/$entry.cc"
+      [[ -f "$harness" ]] || die "harness $harness not found"
+      if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+        local gen="Unix Makefiles"
+        command -v ninja >/dev/null 2>&1 && gen="Ninja"
+        cmake -S "$here/$src" -B "$here/$bdir" -G "$gen" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_COMPILER="${CC:-clang}" -DCMAKE_CXX_COMPILER="${CXX:-clang++}" \
+          -DCMAKE_C_FLAGS="$cflags" -DCMAKE_CXX_FLAGS="$cflags" \
+          -DCMAKE_C_FLAGS_RELEASE="-O1 -g -DNDEBUG" \
+          -DCMAKE_CXX_FLAGS_RELEASE="-O1 -g -DNDEBUG" \
+          -DBUILD_SHARED_LIBS=OFF -DENABLE_OPENMP=OFF -DENABLE_SAMPLES=OFF \
+          -DBUILD_TESTING=OFF >/dev/null
+        cmake --build "$here/$bdir" --target muparser -j"$jobs" >/dev/null
+        "${CXX:-clang++}" -std=c++11 $fflags \
+          -I "$here/$src/include" "$here/$harness" "$here/$bdir/libmuparser.a" \
+          -o "$out/$entry"
+      else
+        in_env "set -e
+gen='Unix Makefiles'
+command -v ninja >/dev/null 2>&1 && gen='Ninja'
+cmake -S /work/$src -B /work/$bdir -G \"\$gen\" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_C_FLAGS='$cflags' -DCMAKE_CXX_FLAGS='$cflags' \
+  -DCMAKE_C_FLAGS_RELEASE='-O1 -g -DNDEBUG' \
+  -DCMAKE_CXX_FLAGS_RELEASE='-O1 -g -DNDEBUG' \
+  -DBUILD_SHARED_LIBS=OFF -DENABLE_OPENMP=OFF -DENABLE_SAMPLES=OFF \
+  -DBUILD_TESTING=OFF >/dev/null
+cmake --build /work/$bdir --target muparser -j$jobs >/dev/null
+mkdir -p /work/build/$slug/ubsan
+clang++ -std=c++11 $fflags \
+  -I /work/$src/include /work/$harness /work/$bdir/libmuparser.a \
+  -o /work/build/$slug/ubsan/$entry
+" || die "sanitizer build failed"
+      fi
+      ;;
+    cjson)
+      if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+        "${CC:-clang}" $fflags -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION \
+          -I "$here/$src" "$here/$src/fuzzing/cjson_read_fuzzer.c" \
+          "$here/$src/cJSON.c" -o "$out/$entry"
+      else
+        in_env "set -e
+mkdir -p /work/build/$slug/ubsan
+clang $fflags -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION \
+  -I /work/$src /work/$src/fuzzing/cjson_read_fuzzer.c \
+  /work/$src/cJSON.c -o /work/build/$slug/ubsan/$entry
+" || die "sanitizer build failed"
+      fi
+      ;;
+    pugixml)
+      if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+        "${CXX:-clang++}" -std=c++11 $fflags \
+          -I "$here/$src/src" "$here/$src/tests/fuzz_parse.cpp" \
+          "$here/$src/src/pugixml.cpp" -o "$out/$entry"
+      else
+        in_env "set -e
+mkdir -p /work/build/$slug/ubsan
+clang++ -std=c++11 $fflags \
+  -I /work/$src/src /work/$src/tests/fuzz_parse.cpp \
+  /work/$src/src/pugixml.cpp -o /work/build/$slug/ubsan/$entry
+" || die "sanitizer build failed"
+      fi
+      ;;
+    tinyxml2)
+      local shim="$here/build/$slug/include-shim"
+      mkdir -p "$shim/tinyxml2"
+      local header="" candidate
+      for candidate in "$here/$src/include/tinyxml2.h" "$here/$src/tinyxml2.h"; do
+        if [[ -f "$candidate" ]]; then header="$candidate"; break; fi
+      done
+      [[ -n "$header" ]] || die "tinyxml2.h not found in $src"
+      ln -sfn "$header" "$shim/tinyxml2/tinyxml2.h"
+      if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+        "${CXX:-clang++}" -std=c++11 $fflags \
+          -I "$shim" -I "$here/$src/include" -I "$here/$src" \
+          "$here/targets/$slug/oss-fuzz/xmltest2.cpp" "$here/$src/tinyxml2.cpp" \
+          -o "$out/$entry"
+      else
+        in_env "set -e
+mkdir -p /work/build/$slug/ubsan
+clang++ -std=c++11 $fflags \
+  -I /work/build/$slug/include-shim -I /work/$src/include -I /work/$src \
+  /work/targets/$slug/oss-fuzz/xmltest2.cpp /work/$src/tinyxml2.cpp \
+  -o /work/build/$slug/ubsan/$entry
+" || die "sanitizer build failed"
+      fi
+      ;;
+    *)
+      die "sanitizer recipe does not cover $slug"
+      ;;
+  esac
 }
 
 run_bugs() {
@@ -351,11 +452,20 @@ run_bugs() {
   # safety crashes; set FLAB_UBSAN_HALT=1 to capture UBSan-only artifacts too.
   halt_ubsan="${FLAB_UBSAN_HALT:-0}"
 
-  [[ -x "$bin" ]] || build_ubsan "$slug"
+  if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
+    if [[ ! -x "$bin" ]] || ! "$bin" -help=1 >/dev/null 2>&1; then
+      build_ubsan "$slug"
+    fi
+  else
+    if [[ ! -x "$bin" ]] || ! in_env "/work/$bin -help=1 >/dev/null 2>&1"; then
+      build_ubsan "$slug"
+    fi
+  fi
 
   mkdir -p "$corpus" "$arts"
   local d
-  for d in "work/$slug/cloud/min" "targets/$slug/seeds" "$@"; do
+  for d in "work/$slug/submission" "work/$slug/cloud/min" "work/$slug/cloud/libfuzzer" \
+           "work/$slug/corpus-hunt" "work/$slug/corpus-alt" "targets/$slug/seeds" "$@"; do
     [[ -d "$d" ]] || continue
     find "$d" -maxdepth 1 -type f -exec cp -n {} "$corpus/" \; 2>/dev/null || true
   done
@@ -549,6 +659,11 @@ case "$command" in
       bugs)      run_bugs "$slug" "$secs" "$@" ;;
       *)         die "unknown engine: $engine (libfuzzer|afl|bugs)" ;;
     esac
+    ;;
+  build-ubsan)
+    slug="${1:-}"
+    [[ -f "targets/$slug/manifest.json" ]] || die "unknown target: ${slug:-<none>}"
+    build_ubsan "$slug"
     ;;
   merge)
     slug="${1:-}"; shift || true
