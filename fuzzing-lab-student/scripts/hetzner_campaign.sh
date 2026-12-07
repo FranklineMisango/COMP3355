@@ -9,6 +9,7 @@
 #   ./scripts/hetzner_campaign.sh --submit --bugs        # fuzz + bug-hunt + submit
 #   ./scripts/hetzner_campaign.sh --triage-only          # triage libsndfile+muparser corpora
 #   ./scripts/hetzner_campaign.sh --bugs-only            # bug-hunt + triage libsndfile+muparser
+#   ./scripts/hetzner_campaign.sh --rebuild-ubsan        # force rebuild of ASan+UBSan binaries
 #   ./scripts/hetzner_campaign.sh --target libsndfile     # single target
 #   ./scripts/hetzner_campaign.sh --target libsndfile --bugs --submit
 #   ./scripts/hetzner_campaign.sh --duration 2h          # override every duration
@@ -81,19 +82,21 @@ do_submit=0
 do_bugs=0
 triage_only=0
 bugs_only=0
+rebuild_ubsan=0
 single_target=""
 override_duration=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --submit)      do_submit=1; shift ;;
-    --bugs)        do_bugs=1; shift ;;
-    --triage-only) triage_only=1; shift ;;
-    --bugs-only)   bugs_only=1; shift ;;
-    --target)      single_target="$2"; shift 2 ;;
-    --duration)    override_duration="$2"; shift 2 ;;
+    --submit)        do_submit=1; shift ;;
+    --bugs)          do_bugs=1; shift ;;
+    --triage-only)   triage_only=1; shift ;;
+    --bugs-only)     bugs_only=1; shift ;;
+    --rebuild-ubsan) rebuild_ubsan=1; shift ;;
+    --target)        single_target="$2"; shift 2 ;;
+    --duration)      override_duration="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -189,7 +192,7 @@ ensure_ubsan_bin() {
   entry="$(manifest_entry "$slug")"
   bin="build/$slug/ubsan/$entry"
   ensure_source "$slug"
-  if [[ ! -x "$bin" ]] || ! "$bin" -help=1 >/dev/null 2>&1; then
+  if [[ "$rebuild_ubsan" == "1" ]] || [[ ! -f "build/$slug/ubsan/.ubsan-v2" ]] || [[ ! -x "$bin" ]] || ! "$bin" -help=1 >/dev/null 2>&1; then
     log "  Building ASan+UBSan binary for $slug ..."
     tools/cloud_fuzz.sh build-ubsan "$slug" 2>&1 | tail -8 || return 1
   fi
@@ -228,6 +231,16 @@ run_triage() {
     "work/$slug/cloud/bugs-corpus" \
     "work/$slug/corpus-hunt" \
     "work/$slug/corpus-alt" \
+    "work/$slug/local_runs" \
+    "work/$slug/gen" \
+    "work/$slug/gen_seeds" \
+    "work/$slug/gen_deep" \
+    "work/$slug/deep" \
+    "work/$slug/gen-edges" \
+    "work/$slug/gen_legacy" \
+    "work/$slug/gen_meta" \
+    "work/$slug/gen_meta2" \
+    "work/$slug/bugs-alt" \
     "work/$slug/cloud/libfuzzer" \
     "targets/$slug/seeds"; do
     if [[ -d "$d" ]] && [[ -n "$(find "$d" -type f -print -quit 2>/dev/null)" ]]; then

@@ -5,7 +5,8 @@ Keys are "<slug>:<file>:<line>"; a finding matches when its location ends with
 and this file has to reach the Hetzner box through git.)
 
 Line numbers refer to the pinned muparser commit
-508cce97d983c4c61099ceacc11c984a60053967.
+508cce97d983c4c61099ceacc11c984a60053967 and the pinned libsndfile commit
+b9103bd48b6c8fb517ae737fe3baee0c718b804c.
 """
 
 _HARNESS = (
@@ -70,6 +71,27 @@ NOTES = {
             "ecDOMAIN_ERROR when `Round(v) == INT_MIN`.\n\n" + _HARNESS),
     },
 }
+
+_MAT4_NOTE = {
+    "title": "signed integer overflow in mat4_read_header() due to missing negative dimension checks",
+    "root_cause": (
+        "In `mat4_read_header()` (`src/mat4.c:208,259,275-285,318-325`), `rows` and `cols` "
+        "are signed 32-bit `int` values read directly from the MAT4 header via "
+        "`psf_binheader_readf(psf, \"444\", &rows, &cols, &imag)`. Lines 275-282 check "
+        "`rows == 0` and `rows > SF_MAX_CHANNELS` but omit `rows < 0` and `cols < 0`, "
+        "allowing large negative values into `psf->sf.channels` and `psf->sf.frames`. "
+        "Multiplying `psf->sf.channels * psf->sf.frames * psf->bytewidth` (lines 318, 320, 322) "
+        "and `(sf_count_t) rows * (sf_count_t) cols * psf->bytewidth` (line 323) then overflows "
+        "signed 64-bit `sf_count_t` (e.g., `(-2^31) * (-2^31) * 8 = 2^65 > INT64_MAX`), "
+        "triggering signed integer overflow UB and corrupting `psf->dataend` / `psf->datalength`.\n\n"
+        "Note: `src/mat4.c:318`, `320`, `322`, and `323` all stem from this single missing "
+        "validation in `mat4_read_header()`, so file them together as one consolidated report. "
+        "Suggested fix: reject `rows < 1 || rows > SF_MAX_CHANNELS` and `cols < 0` after reading "
+        "the header, and check for multiplication overflow before computing `dataend`."
+    ),
+}
+for _ln in (318, 320, 322, 323):
+    NOTES[f"libsndfile:src/mat4.c:{_ln}"] = _MAT4_NOTE
 
 
 def lookup(slug: str, location: str) -> dict:

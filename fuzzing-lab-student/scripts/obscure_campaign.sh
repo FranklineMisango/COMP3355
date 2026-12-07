@@ -121,7 +121,7 @@ build_ubsan() {
   local entry
   entry="$(python3 -c "import json;print(json.load(open('targets/$slug/manifest.json'))['entry'].split('@')[0])")"
   local bin="build/$slug/ubsan/$entry"
-  [[ -x "$bin" ]] && "$bin" -help=1 >/dev/null 2>&1 && return 0
+  [[ -f "build/$slug/ubsan/.ubsan-v2" && -x "$bin" ]] && "$bin" -help=1 >/dev/null 2>&1 && return 0
   log "building $slug with address+undefined sanitizers"
   FLAB_DOCKER=0 tools/cloud_fuzz.sh build-ubsan "$slug"
 }

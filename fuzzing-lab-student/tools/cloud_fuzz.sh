@@ -299,9 +299,10 @@ build_ubsan() {
   [[ -d "$src" ]] || die "run ./scripts/fetch-sources.sh $slug first"
 
   echo "== building $slug with address+undefined sanitisers (jobs=$jobs)"
-  local cflags='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined'
-  local fflags='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined'
+  local cflags='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined,float-divide-by-zero'
+  local fflags='-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined,float-divide-by-zero'
   mkdir -p "$out"
+  rm -f "$out/.ubsan-v2"
 
   case "$slug" in
     libsndfile)
@@ -438,6 +439,7 @@ clang++ -std=c++11 $fflags \
       die "sanitizer recipe does not cover $slug"
       ;;
   esac
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$out/.ubsan-v2"
 }
 
 run_bugs() {
@@ -453,11 +455,11 @@ run_bugs() {
   halt_ubsan="${FLAB_UBSAN_HALT:-0}"
 
   if [[ "${FLAB_DOCKER:-1}" == "0" ]]; then
-    if [[ ! -x "$bin" ]] || ! "$bin" -help=1 >/dev/null 2>&1; then
+    if [[ ! -f "build/$slug/ubsan/.ubsan-v2" ]] || [[ ! -x "$bin" ]] || ! "$bin" -help=1 >/dev/null 2>&1; then
       build_ubsan "$slug"
     fi
   else
-    if [[ ! -x "$bin" ]] || ! in_env "/work/$bin -help=1 >/dev/null 2>&1"; then
+    if [[ ! -f "build/$slug/ubsan/.ubsan-v2" ]] || [[ ! -x "$bin" ]] || ! in_env "/work/$bin -help=1 >/dev/null 2>&1"; then
       build_ubsan "$slug"
     fi
   fi
