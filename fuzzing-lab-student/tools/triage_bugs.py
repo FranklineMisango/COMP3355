@@ -47,9 +47,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 
-ASAN_RE = re.compile(r"ERROR: AddressSanitizer: ([A-Za-z0-9_-]+)")
+ASAN_RE = re.compile(r"(?:ERROR:\s*)?AddressSanitizer:\s*([A-Za-z0-9_-]+)")
 UBSAN_RE = re.compile(
-    r"([A-Za-z0-9_./+-]+\.(?:c|cc|cpp|cxx|h|hpp)):(\d+):(\d+): runtime error: ([^\n]+)")
+    r"([A-Za-z0-9_./+-]+\.(?:c|cc|cpp|cxx|h|hpp)):(\d+)(?::(\d+))?: runtime error: ([^\n]+)")
+LIBFUZZER_DEADLY_RE = re.compile(r"ERROR: libFuzzer: ([^\n]+)")
+ASSERT_RE = re.compile(r"Assertion `([^']+)' failed")
 FRAME_RE = re.compile(r"^\s*#(\d+) 0x[0-9a-f]+ in (\S+) (\S+?):(\d+)(?::(\d+))?", re.M)
 IGNORED_FRAME = re.compile(
     r"(compiler-rt|sanitizer_common|asan_|ubsan_|libFuzzer|FuzzerLoop|"
@@ -100,20 +102,40 @@ def first_project_frame(text: str) -> tuple[str, str]:
     return "?", "?"
 
 
-def parse_findings(text: str) -> list[dict]:
-    """All distinct findings in one run's output (UBSan may report several)."""
+def parse_findings(text: str, returncode: int = 0) -> list[dict]:
+    """All distinct findings in one run's output (UBSan, ASan, signals, asserts)."""
     out = []
     for m in UBSAN_RE.finditer(text):
         path, line, _col, msg = m.groups()
         out.append({"kind": "ub", "type": ub_type(msg),
                     "location": f"{short_path(path)}:{line}",
                     "message": msg.strip()})
-    am = ASAN_RE.search(text)
-    if am:
+
+    asan_matches = list(ASAN_RE.finditer(text))
+    if asan_matches:
+        am = next((m for m in asan_matches if m.group(1) != "DEADLYSIGNAL"), asan_matches[0])
         func, loc = first_project_frame(text[am.start():])
+        if loc == "?":
+            func, loc = first_project_frame(text)
         out.append({"kind": "memory", "type": am.group(1), "location": loc,
                     "function": func,
                     "message": text[am.start():am.start() + 200].splitlines()[0]})
+    else:
+        asm = ASSERT_RE.search(text)
+        lfm = LIBFUZZER_DEADLY_RE.search(text)
+        if asm:
+            func, loc = first_project_frame(text)
+            out.append({"kind": "crash", "type": "assertion-failure", "location": loc,
+                        "function": func, "message": asm.group(0)})
+        elif lfm:
+            func, loc = first_project_frame(text)
+            ctype = re.sub(r"[^a-z0-9]+", "-", lfm.group(1).lower()).strip("-")[:40] or "libfuzzer-error"
+            out.append({"kind": "crash", "type": ctype, "location": loc,
+                        "function": func, "message": lfm.group(0)})
+        elif returncode != 0 and returncode != -1 and not out and "[triage] timed out" not in text:
+            func, loc = first_project_frame(text)
+            out.append({"kind": "crash", "type": f"exit-{returncode}", "location": loc,
+                        "function": func, "message": f"exited with code {returncode}"})
     return out
 
 
@@ -121,7 +143,7 @@ def signature(f: dict) -> str:
     return hashlib.sha1(f"{f['kind']}|{f['type']}|{f['location']}".encode()).hexdigest()[:10]
 
 
-def run_one(binary: str, seed: str, timeout: int) -> tuple[str, str]:
+def run_one(binary: str, seed: str, timeout: int) -> tuple[str, str, int]:
     env = dict(os.environ)
     env["ASAN_OPTIONS"] = ("detect_leaks=0:abort_on_error=0:symbolize=1:"
                            "allocator_may_return_null=1:handle_abort=1")
@@ -132,11 +154,11 @@ def run_one(binary: str, seed: str, timeout: int) -> tuple[str, str]:
     try:
         r = subprocess.run([binary, seed], capture_output=True, text=True,
                            errors="replace", timeout=timeout, env=env)
-        return seed, (r.stdout + "\n" + r.stderr)
+        return seed, (r.stdout + "\n" + r.stderr), r.returncode
     except subprocess.TimeoutExpired as e:
         txt = (e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes)
                else (e.stderr or ""))
-        return seed, txt + "\n[triage] timed out\n"
+        return seed, txt + "\n[triage] timed out\n", -1
 
 
 def collect_inputs(paths: list[str]) -> list[Path]:
@@ -181,14 +203,19 @@ def note_for(slug: str, location: str) -> dict:
 
 def draft_report(slug: str, manifest: dict, f: dict, seed_rel: str, binary: str,
                  log: str) -> str:
-    sanitizer = "AddressSanitizer" if f["kind"] == "memory" else "UndefinedBehaviorSanitizer"
+    sanitizer = {
+        "memory": "AddressSanitizer",
+        "ub": "UndefinedBehaviorSanitizer",
+        "crash": "Runtime crash / signal",
+    }.get(f["kind"], f["kind"])
     note = note_for(slug, f["location"])
     root = note.get("root_cause") or (
         "TODO - explain the defect: which value is attacker-controlled, why it is "
         "not validated, and what the consequence is. Use the source excerpt below.")
     title = note.get("title") or f"{f['type']} at {f['location']}"
     stack = "\n".join(l for l in log.splitlines()
-                      if "runtime error" in l or "ERROR: AddressSanitizer" in l
+                      if "runtime error" in l or "AddressSanitizer:" in l
+                      or "ERROR: libFuzzer:" in l or "Assertion `" in l
                       or re.match(r"\s*#\d+ ", l))[:4000]
     return f"""**Subject:** `[COMP3355 fuzzing] {slug} - {title}`
 
@@ -258,14 +285,14 @@ def main() -> int:
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
         futs = [ex.submit(run_one, str(binary), str(f), args.timeout) for f in inputs]
         for fut in cf.as_completed(futs):
-            seed, text = fut.result()
+            seed, text, returncode = fut.result()
             done += 1
             if done % 500 == 0:
                 print(f"  ... {done}/{len(inputs)} replayed, {len(findings)} distinct so far",
                       flush=True)
             size = Path(seed).stat().st_size
             seen_in_seed: set[str] = set()
-            for f in parse_findings(text):
+            for f in parse_findings(text, returncode):
                 key = signature(f)
                 if key in seen_in_seed:
                     continue
@@ -279,7 +306,10 @@ def main() -> int:
                     if size < cur["seed_size"]:  # keep the smallest reproducer
                         cur.update(seed=seed, seed_size=size, log=text)
 
-    ordered = sorted(findings.values(), key=lambda f: (f["kind"] != "memory", f["location"]))
+    ordered = sorted(
+        findings.values(),
+        key=lambda f: ({"memory": 0, "crash": 1, "ub": 2}.get(f["kind"], 3), f["location"]),
+    )
     rows = []
     for i, f in enumerate(ordered):
         d = out / f"{i:02d}-{f['kind']}-{f['sig']}"
