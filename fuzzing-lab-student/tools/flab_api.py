@@ -4,6 +4,8 @@
     ./tools/flab_api.py login
     ./tools/flab_api.py score [target]
     ./tools/flab_api.py bugs <target> [--limit N] [--max-seeds N]
+    ./tools/flab_api.py coverage <target> [--file <path>] [--top N] [--scope SCOPE]
+    ./tools/flab_api.py submit <target> <path...>
 
 Credentials are read from FLAB_USER/FLAB_PASSWORD or auto-loaded from
 <lab_root>/.flab-creds, and are never written to disk or argv.
@@ -11,6 +13,8 @@ Credentials are read from FLAB_USER/FLAB_PASSWORD or auto-loaded from
 from __future__ import annotations
 
 import argparse
+import gzip
+import io
 import json
 import os
 import sys
@@ -18,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -80,7 +85,7 @@ def _send(request) -> tuple[int, dict]:
     if _cookies:
         request.add_header("Cookie", _cookie_header())
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.urlopen(request, timeout=240) as response:
             _absorb_cookies(response.headers)
             return response.status, _as_json(response.read())
     except urllib.error.HTTPError as exc:
@@ -93,6 +98,14 @@ def _post(path: str, payload: dict, csrf: str | None = None) -> tuple[int, dict]
     if csrf:
         headers["X-CSRF-Token"] = csrf
     data = json.dumps(payload).encode()
+    return _send(urllib.request.Request(BASE + path, data=data, headers=headers, method="POST"))
+
+
+def _post_bytes(path: str, data: bytes, content_type: str, csrf: str | None = None) -> tuple[int, dict]:
+    headers = _headers()
+    headers["Content-Type"] = content_type
+    if csrf:
+        headers["X-CSRF-Token"] = csrf
     return _send(urllib.request.Request(BASE + path, data=data, headers=headers, method="POST"))
 
 
@@ -310,22 +323,358 @@ def cmd_bugs(target: str, csrf: str, limit: int = 25, max_seeds: int = 0) -> int
     return 0
 
 
+def _pick_personal_scope(scopes: list[dict], user: str) -> str | None:
+    """Choose the student's own scope value from `/api/source` scope options."""
+    candidates = [str(s.get("value") or "") for s in scopes if s.get("value") and s.get("value") != "class"]
+    if not candidates:
+        return None
+    preferred = ("self", "mine", "me", "myself", f"student:{user}", user)
+    for pref in preferred:
+        if pref in candidates:
+            return pref
+    return candidates[0]
+
+
+def _collapse_ranges(nums: list[int]) -> list[str]:
+    """Format sorted line numbers into compact `a-b` / `a` range strings."""
+    if not nums:
+        return []
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f"{start}-{prev}" if prev > start else str(start))
+            start = prev = n
+    ranges.append(f"{start}-{prev}" if prev > start else str(start))
+    return ranges
+
+
+def _cmd_coverage_file(target: str, file_path: str, csrf: str, scope: str = "class") -> int:
+    q_target = urllib.parse.quote(target, safe="")
+    q_file = urllib.parse.quote(file_path, safe="")
+    user = os.environ.get("FLAB_USER", "")
+    used_scope = scope
+    status, data, csrf = _get_authed(
+        f"/api/source/{q_target}?file={q_file}&scope={urllib.parse.quote(used_scope, safe='')}", csrf
+    )
+    if status in (502, 503, 504) and used_scope == "class" and user:
+        print(f"WARN: scope=class timed out ({status}); falling back to scope={user}", file=sys.stderr)
+        used_scope = user
+        status, data, csrf = _get_authed(
+            f"/api/source/{q_target}?file={q_file}&scope={urllib.parse.quote(used_scope, safe='')}", csrf
+        )
+    if status != 200:
+        print(f"source file fetch failed ({status}): {json.dumps(data)[:300]}", file=sys.stderr)
+        return 1
+
+    lines = data.get("lines") or []
+    uncovered = [int(ln["n"]) for ln in lines if ln.get("state") == "uncovered" and ln.get("n") is not None]
+    exclusive = [int(ln["n"]) for ln in lines
+                 if ln.get("state") == "covered" and ln.get("students") == 1 and ln.get("n") is not None]
+    print(f"{target} :: {data.get('file', file_path)} (scope={used_scope}) "
+          f"({data.get('covered_lines')}/{data.get('executable_lines')} lines = {data.get('coverage_percent')}%)")
+    print(f"  Uncovered ({len(uncovered)} line(s)): " +
+          (", ".join(_collapse_ranges(uncovered)[:40]) or "none"))
+    if len(_collapse_ranges(uncovered)) > 40:
+        print(f"    ... +{len(_collapse_ranges(uncovered)) - 40} more ranges")
+    if used_scope == "class":
+        print(f"  Exclusive students==1 ({len(exclusive)} line(s)): " +
+              (", ".join(_collapse_ranges(exclusive)[:40]) or "none"))
+    return 0
+
+
+def cmd_coverage(target: str, csrf: str, file_path: str | None = None,
+                 top: int = 20, scope: str = "class") -> int:
+    """Fetch class vs personal source coverage map and rank catch-up/uniqueness files."""
+    if file_path:
+        return _cmd_coverage_file(target, file_path, csrf, scope=scope)
+
+    q_target = urllib.parse.quote(target, safe="")
+    user = os.environ.get("FLAB_USER", "")
+    class_data: dict | None = None
+    my_data: dict = {}
+    personal_scope: str | None = None
+
+    if scope == "class":
+        status, body, csrf = _get_authed(f"/api/source/{q_target}?scope=class", csrf)
+        if status == 200:
+            class_data = body
+            personal_scope = _pick_personal_scope(class_data.get("scopes") or [], user)
+            if personal_scope:
+                st, my_body, csrf = _get_authed(
+                    f"/api/source/{q_target}?scope={urllib.parse.quote(personal_scope, safe='')}", csrf
+                )
+                if st == 200:
+                    my_data = my_body
+                else:
+                    print(f"WARN: personal scope {personal_scope!r} returned {st}", file=sys.stderr)
+        elif status in (502, 503, 504) and user:
+            print(f"WARN: scope=class timed out ({status}); falling back to personal scope {user!r}",
+                  file=sys.stderr)
+            personal_scope = user
+        else:
+            print(f"coverage fetch failed ({status}): {json.dumps(body)[:300]}", file=sys.stderr)
+            return 1
+    else:
+        personal_scope = scope
+
+    if class_data is None:
+        assert personal_scope is not None
+        st, my_body, csrf = _get_authed(
+            f"/api/source/{q_target}?scope={urllib.parse.quote(personal_scope, safe='')}", csrf
+        )
+        if st != 200:
+            print(f"coverage fetch failed ({st}): {json.dumps(my_body)[:300]}", file=sys.stderr)
+            return 1
+        my_data = my_body
+
+    base_files = (class_data.get("files") if class_data is not None else my_data.get("files")) or []
+    my_by_file = {f.get("file"): f for f in (my_data.get("files") or []) if f.get("file")}
+    rows = []
+    for cf in base_files:
+        fname = str(cf.get("file") or "")
+        mf = my_by_file.get(fname, {})
+        c_exec = int(cf.get("executable_lines") or mf.get("executable_lines") or 0)
+        m_cov = int(mf.get("covered_lines") or 0)
+        m_pct = float(mf.get("coverage_percent") or 0.0)
+        if class_data is not None:
+            c_cov = int(cf.get("covered_lines") or 0)
+            c_pct = float(cf.get("coverage_percent") or 0.0)
+            gap = c_cov - m_cov
+            uncov = max(0, c_exec - c_cov)
+        else:
+            c_cov = m_cov
+            c_pct = m_pct
+            gap = 0
+            uncov = max(0, c_exec - m_cov)
+        rows.append({
+            "file": fname,
+            "short_name": cf.get("short_name") or fname,
+            "has_source": bool(cf.get("has_source", True)),
+            "executable_lines": c_exec,
+            "class_covered_lines": c_cov,
+            "class_coverage_percent": c_pct,
+            "my_covered_lines": m_cov,
+            "my_coverage_percent": m_pct,
+            "catchup_gap": gap,
+            "class_uncovered": uncov,
+        })
+
+    if class_data is not None:
+        catchup = sorted(rows, key=lambda r: (-r["catchup_gap"], -(r["class_coverage_percent"] - r["my_coverage_percent"]), r["file"]))
+    else:
+        catchup = sorted(rows, key=lambda r: (-r["class_uncovered"], r["my_coverage_percent"], r["file"]))
+    uniqueness = sorted(rows, key=lambda r: (-r["class_uncovered"], r["class_coverage_percent"], r["file"]))
+
+    src_summary = class_data if class_data is not None else my_data
+    stats = src_summary.get("stats") or {}
+    summary = stats.get("summary") or {}
+    viewer = summary.get("viewer") or {}
+    average = summary.get("average") or {}
+    best = summary.get("best") or {}
+
+    out_dir = HERE / "work" / "coverage-maps"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / f"{target}.json"
+    md_path = out_dir / f"{target}.md"
+    payload = {
+        "target": target,
+        "personal_scope": personal_scope,
+        "has_class_scope": class_data is not None,
+        "scopes": src_summary.get("scopes") or [],
+        "class_total_covered_lines": class_data.get("total_covered_lines") if class_data else None,
+        "class_total_executable_lines": src_summary.get("total_executable_lines"),
+        "class_coverage_percent": class_data.get("coverage_percent") if class_data else None,
+        "my_total_covered_lines": my_data.get("total_covered_lines"),
+        "my_coverage_percent": my_data.get("coverage_percent"),
+        "stats": stats,
+        "catchup_top": catchup[:top],
+        "uniqueness_top": uniqueness[:top],
+        "all_files": rows,
+    }
+    json_path.write_text(json.dumps(payload, indent=2))
+
+    md = [f"# Coverage Map: {target}\n"]
+    if class_data is not None:
+        md.append(
+            f"- Class lines: **{class_data.get('total_covered_lines')}/{class_data.get('total_executable_lines')}** "
+            f"(**{stats.get('class_coverage_percent', class_data.get('coverage_percent'))}%**), "
+            f"class branches: **{stats.get('class_branch_percent', '?')}%** "
+            f"({stats.get('students', '?')} students, {stats.get('seeds_evaluated', '?')} seeds)"
+        )
+    else:
+        md.append(
+            f"- Personal fallback mode (`scope=class` timed out; showing personal scope `{personal_scope}`)"
+        )
+    md.extend([
+        f"- Personal scope (`{personal_scope}`): "
+        f"**{my_data.get('total_covered_lines', '?')}/{my_data.get('total_executable_lines', '?')}** lines "
+        f"(**{my_data.get('coverage_percent', '?')}%**)",
+        f"- Branch summary — you: `{viewer.get('coverage', '?')}%` cov / `{viewer.get('uniqueness', '?')}%` uniq; "
+        f"avg: `{average.get('coverage', '?')}%`; best: `{best.get('coverage', '?')}%` cov / `{best.get('uniqueness', '?')}%` uniq\n",
+    ])
+    if class_data is not None:
+        md.extend([
+            f"## Catch-up Gaps (top {top} by class_covered - my_covered)\n",
+            "| file | exec | mine | class | gap (lines) | mine % | class % |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in catchup[:top]:
+            md.append(
+                f"| `{r['short_name']}` (`{r['file']}`) | {r['executable_lines']} | "
+                f"{r['my_covered_lines']} | {r['class_covered_lines']} | {r['catchup_gap']} | "
+                f"{r['my_coverage_percent']:.2f}% | {r['class_coverage_percent']:.2f}% |"
+            )
+        md.extend([
+            f"\n## Uniqueness Targets (top {top} by executable - class_covered)\n",
+            "| file | exec | class | uncovered by class | class % | mine % |",
+            "|---|---:|---:|---:|---:|---:|",
+        ])
+        for r in uniqueness[:top]:
+            md.append(
+                f"| `{r['short_name']}` (`{r['file']}`) | {r['executable_lines']} | "
+                f"{r['class_covered_lines']} | {r['class_uncovered']} | "
+                f"{r['class_coverage_percent']:.2f}% | {r['my_coverage_percent']:.2f}% |"
+            )
+    else:
+        md.extend([
+            f"## Personal Uncovered Files (top {top} by executable - my_covered)\n",
+            "| file | exec | mine | uncovered | mine % |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for r in uniqueness[:top]:
+            md.append(
+                f"| `{r['short_name']}` (`{r['file']}`) | {r['executable_lines']} | "
+                f"{r['my_covered_lines']} | {r['class_uncovered']} | "
+                f"{r['my_coverage_percent']:.2f}% |"
+            )
+    md_path.write_text("\n".join(md) + "\n")
+
+    print(f"\n=== {target} coverage (scope={personal_scope}, class={class_data is not None}) ===")
+    if class_data is not None:
+        print(f"Class: {class_data.get('total_covered_lines')}/{class_data.get('total_executable_lines')} lines, "
+              f"class_branch={stats.get('class_branch_percent', '?')}% | "
+              f"You: cov={viewer.get('coverage', '?')}% uniq={viewer.get('uniqueness', '?')}% | "
+              f"Best: cov={best.get('coverage', '?')}% uniq={best.get('uniqueness', '?')}%")
+        print("Top catch-up files:")
+        for r in catchup[:min(10, top)]:
+            print(f"  gap={r['catchup_gap']:>4}  mine={r['my_covered_lines']:>4}/{r['executable_lines']:<4} "
+                  f"class={r['class_covered_lines']:>4}  {r['file']}")
+        print("Top uniqueness files (uncovered by whole class):")
+        for r in uniqueness[:min(10, top)]:
+            print(f"  uncov={r['class_uncovered']:>4}  class={r['class_covered_lines']:>4}/{r['executable_lines']:<4} "
+                  f"({r['class_coverage_percent']:5.1f}%)  {r['file']}")
+    else:
+        print(f"Personal: {my_data.get('total_covered_lines')}/{my_data.get('total_executable_lines')} lines "
+              f"({my_data.get('coverage_percent')}%), You: cov={viewer.get('coverage', '?')}% | "
+              f"Best: cov={best.get('coverage', '?')}%")
+        print("Top personal uncovered files:")
+        for r in uniqueness[:min(15, top)]:
+            print(f"  uncov={r['class_uncovered']:>4}  mine={r['my_covered_lines']:>4}/{r['executable_lines']:<4} "
+                  f"({r['my_coverage_percent']:5.1f}%)  {r['file']}")
+    print(f"Wrote {md_path.relative_to(HERE)} and {json_path.relative_to(HERE)}")
+    return 0
+
+
+def cmd_submit(target: str, paths: list[str], csrf: str) -> int:
+    """Pack seed files into an uncompressed ZIP + gzip stream and POST to /api/submit-archive."""
+    seen_names: set[str] = set()
+    files: list[Path] = []
+    for raw in paths:
+        p = Path(raw)
+        if p.is_dir():
+            candidates = sorted(x for x in p.iterdir() if x.is_file())
+        elif p.is_file():
+            candidates = [p]
+        else:
+            print(f"No such seed path: {raw}", file=sys.stderr)
+            return 2
+        for c in candidates:
+            if c.name in seen_names:
+                continue
+            seen_names.add(c.name)
+            files.append(c)
+
+    if not files:
+        print("No seed files to submit.", file=sys.stderr)
+        return 2
+
+    limit = 20 * 1024 * 1024
+    selected: list[tuple[str, bytes]] = []
+    total_raw = 0
+    for f in files:
+        data = f.read_bytes()
+        if not data:
+            continue
+        if total_raw + len(data) > limit:
+            print(f"WARN: hit 20 MiB cap after {len(selected)}/{len(files)} file(s)", file=sys.stderr)
+            break
+        total_raw += len(data)
+        selected.append((f.name, data))
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name, data in selected:
+            zf.writestr(name, data)
+    payload = gzip.compress(buf.getvalue())
+    endpoint = f"/api/submit-archive?target={urllib.parse.quote(target, safe='')}"
+    print(f"Uploading {len(selected)} seed(s) ({total_raw} raw B, {len(payload)} B gzipped) to {target}...",
+          flush=True)
+
+    for attempt in range(1, 11):
+        status, body = _post_bytes(endpoint, payload, "application/octet-stream", csrf)
+        if status == 401:
+            time.sleep(3)
+            new_csrf, _ = login()
+            if new_csrf is not None:
+                csrf = new_csrf
+                status, body = _post_bytes(endpoint, payload, "application/octet-stream", csrf)
+        if status == 202:
+            print(f"Queued: {json.dumps(body)}")
+            return 0
+        if status == 409:
+            print(f"Evaluator busy (409, attempt {attempt}/10), waiting 30s...", flush=True)
+            time.sleep(30)
+            continue
+        print(f"Submission failed (HTTP {status}): {json.dumps(body)[:400]}", file=sys.stderr)
+        return 1
+
+    print("Gave up after 10 busy retries (409).", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         print(__doc__)
         return 2
 
     cmd = argv[1]
-    if cmd not in ("login", "score", "bugs"):
+    if cmd not in ("login", "score", "bugs", "coverage", "submit"):
         print(__doc__)
         return 2
     bugs_args = None
+    cov_args = None
+    sub_args = None
     if cmd == "bugs":
         ap = argparse.ArgumentParser(prog="flab_api.py bugs")
         ap.add_argument("target")
         ap.add_argument("--limit", type=int, default=25)
         ap.add_argument("--max-seeds", type=int, default=0)
         bugs_args = ap.parse_args(argv[2:])
+    elif cmd == "coverage":
+        ap = argparse.ArgumentParser(prog="flab_api.py coverage")
+        ap.add_argument("target")
+        ap.add_argument("--file", default=None)
+        ap.add_argument("--top", type=int, default=20)
+        ap.add_argument("--scope", default="class")
+        cov_args = ap.parse_args(argv[2:])
+    elif cmd == "submit":
+        ap = argparse.ArgumentParser(prog="flab_api.py submit")
+        ap.add_argument("target")
+        ap.add_argument("paths", nargs="+")
+        sub_args = ap.parse_args(argv[2:])
 
     csrf, info = login()
     if csrf is None:
@@ -344,6 +693,13 @@ def main(argv: list[str]) -> int:
         assert bugs_args is not None
         return cmd_bugs(bugs_args.target, csrf,
                         limit=bugs_args.limit, max_seeds=bugs_args.max_seeds)
+    if cmd == "coverage":
+        assert cov_args is not None
+        return cmd_coverage(cov_args.target, csrf,
+                            file_path=cov_args.file, top=cov_args.top, scope=cov_args.scope)
+    if cmd == "submit":
+        assert sub_args is not None
+        return cmd_submit(sub_args.target, sub_args.paths, csrf)
 
     status, score, csrf = _get_authed("/api/my-score", csrf)
     if status != 200:

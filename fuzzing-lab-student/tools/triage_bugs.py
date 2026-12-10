@@ -61,12 +61,14 @@ IGNORED_FRAME = re.compile(
 def ub_type(msg: str) -> str:
     """Normalise a UBSan message to a short error type."""
     m = msg.lower()
+    if "unsigned integer overflow" in m:
+        return "unsigned-integer-overflow"
     if "signed integer overflow" in m:
         return "signed-integer-overflow"
     if "outside the range of representable values" in m:
         return "float-cast-overflow"
     if m.startswith("negation of"):
-        return "negation-overflow"
+        return "unsigned-negation" if "unsigned" in m else "negation-overflow"
     if "shift exponent" in m or "left shift" in m:
         return "invalid-shift"
     if "division by zero" in m:
@@ -77,8 +79,6 @@ def ub_type(msg: str) -> str:
         return "null-pointer-use"
     if "index" in m and "out of bounds" in m:
         return "array-index-out-of-bounds"
-    if "unsigned integer overflow" in m:
-        return "unsigned-integer-overflow"
     if "not a valid value for type" in m or "load of value" in m:
         return "invalid-enum-or-bool-load"
     return re.sub(r"[^a-z]+", "-", m.split(":")[0])[:40].strip("-") or "undefined-behaviour"

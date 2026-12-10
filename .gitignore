@@ -1,4 +1,5 @@
 /Previous_Years_Materials/
+/COMP3355_Notes/
 /pem_folder/
 /**bug_hunt**/
 **__pycache__/
@@ -15,6 +16,7 @@
 *.fdb_latexmk
 *.synctex.gz
 *.csv
+**/report/**
 
 # Intermediate layout/formatting files
 *.bcf
