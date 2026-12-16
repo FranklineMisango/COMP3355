@@ -37,3 +37,6 @@ fuzzing-lab-essential.tar.gz
 
 # Local credentials (FLAB password lives here)
 .env
+.env.*
+*.pem
+*.key
