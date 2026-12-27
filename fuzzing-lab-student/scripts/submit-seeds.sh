@@ -46,9 +46,9 @@ if [[ "$login_status" != "200" ]]; then
   if [[ "$login_status" == "429" ]]; then
     echo "Too many failed attempts: wait, or ask the tutor to unlock the account." >&2
   elif [[ "$login_status" == "401" ]]; then
-    echo "The password never reaches the server intact: it contains '#' and '\$'." >&2
-    echo "Pass it single-quoted — FLAB_PASSWORD='<your-password>' — and never via a" >&2
-    echo "double-quoted line in .env (\$3 would expand to nothing)." >&2
+    echo "Check password quoting: wrap FLAB_PASSWORD in single quotes if it" >&2
+    echo "contains shell metacharacters like '\$' or '#', and avoid double-quoted" >&2
+    echo "lines in .env." >&2
   fi
   # Exit 3 = "credentials/config are wrong, retrying cannot help". Callers use
   # this to stop a busy-retry loop instead of hammering the login endpoint.

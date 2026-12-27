@@ -40,3 +40,9 @@ fuzzing-lab-essential.tar.gz
 .env.*
 *.pem
 *.key
+
+# OS & debugger artifacts
+.DS_Store
+.gdb_history
+.format-backup/
+**/software_notes/

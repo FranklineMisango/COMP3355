@@ -64,7 +64,7 @@ python3 work/flab_status.py target libsndfile
 ```bash
 # === REQUIRED ===
 export FLAB_USER=<your-student-id>
-export FLAB_PASSWORD='<your-password>'  # Single quotes! $3 expands in double quotes
+export FLAB_PASSWORD='<your-password>'  # Single quotes prevent shell expansion of '$'
 export FLAB_URL=https://comp3355-fuzzing.lantern.cool
 
 # === MODE ===
@@ -229,7 +229,7 @@ python3 work/flab_status.py queue
 # If stuck on 409 (busy), wait and retry
 # If 401 (auth), check password quoting: single quotes only!
 export FLAB_PASSWORD='<your-password>'  # CORRECT
-# export FLAB_PASSWORD="<your-password>"  # WRONG - expands $3
+# export FLAB_PASSWORD="<your-password>"  # WRONG - shell expands '$' variables
 
 # Submit in smaller chunks if large corpus
 work/submit_parts.sh <slug> work/<slug>/split p0
